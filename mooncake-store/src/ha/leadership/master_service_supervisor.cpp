@@ -1420,6 +1420,11 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                           ->StopSlotOwnerHeartbeat();
                                       wrapped_master_service
                                           ->StopInterMasterRpc();
+                                      // Stop the vsegment metrics refresh
+                                      // thread while the serving instance is
+                                      // still alive; gauges stay zeroed.
+                                      wrapped_master_service
+                                          ->StopVSegmentMetrics();
                                       wrapped_master_service
                                           ->StopBatchOpLogWriter();
                                       cvm_membership_coordinator
