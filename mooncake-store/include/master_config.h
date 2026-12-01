@@ -354,6 +354,9 @@ class MasterServiceSupervisorConfig {
     // 每个 partition 每个 profile 初始化时预建的 vsegment 数量（>=1）。
     // master.cpp 从 --vsegment_initial_count flag 解析注入。
     uint32_t vsegment_auto_plan_initial_count = 1;
+    // 候补（备用卷）策略：0 = 关闭；candidate_length_bytes 0 = 自动。
+    uint32_t vsegment_auto_plan_spare_target = 0;
+    uint64_t vsegment_auto_plan_candidate_length_bytes = 0;
 
     // Metrics reporting to HA backend (etcd/redis).
     bool enable_metrics_report_to_backend =
