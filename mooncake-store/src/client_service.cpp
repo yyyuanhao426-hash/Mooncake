@@ -174,6 +174,7 @@ std::optional<ContiguousSliceRange> GetContiguousSliceRange(
 struct ReplicaTransferSummary {
     size_t allocated_memory_replicas = 0;
     size_t allocated_nof_replicas = 0;
+    size_t allocated_vsegment_replicas = 0;
     size_t successful_memory_transfers = 0;
     size_t successful_nof_transfers = 0;
     size_t failed_memory_transfers = 0;
@@ -183,6 +184,7 @@ struct ReplicaTransferSummary {
     void RecordAllocatedReplica(const Replica::Descriptor& replica) {
         if (replica.is_memory_replica() || replica.is_vsegment_replica()) {
             ++allocated_memory_replicas;
+            if (replica.is_vsegment_replica()) ++allocated_vsegment_replicas;
         } else if (replica.is_nof_replica()) {
             ++allocated_nof_replicas;
         }
@@ -210,6 +212,14 @@ struct ReplicaTransferSummary {
 
 bool HasExpectedReplicaAllocation(const ReplicateConfig& config,
                                   const ReplicaTransferSummary& summary) {
+    // VSegment is a logical replica type, finalized as MEMORY even when its
+    // physical stripes use NoF. The master validates the NoF profile medium.
+    if (config.replica_num == 0 && config.nof_replica_num > 0 &&
+        summary.allocated_vsegment_replicas == config.nof_replica_num &&
+        summary.allocated_memory_replicas == summary.allocated_vsegment_replicas &&
+        summary.allocated_nof_replicas == 0) {
+        return true;
+    }
     if (config.nof_replica_num == 0) {
         return summary.allocated_memory_replicas > 0;
     }

@@ -22,6 +22,36 @@ configuration without connecting to Mooncake:
 ./mooncake_kvtest reader.json --check-config
 ```
 
+## NoF-backed vsegments
+
+Build the master and clients with `USE_NOF=ON`. The published vsegment quota
+snapshot must have a default profile with `required_medium=nof`, quotas backed
+by registered NoF segments, and stripe size / I/O alignment compatible with
+the NoF device block size. A DRAM default profile is rejected for an explicit
+NoF write; changing the client replica count does not change the quota profile.
+
+Start the writer with:
+
+```bash
+MC_MEM_REPLICA_NUM=0 MC_NOF_REPLICA_NUM=1 ./mooncake_kvtest writer.json
+```
+
+The environment overrides `store.replica_num` in the JSON. Restart the writer
+after changing these variables. Use fresh keys for the test. Vsegments are
+logical replicas; their layout members carry the NoF backend and the client
+submits their stripes through SPDK. Mixed memory + NoF replica requests are
+currently unsupported in vsegment mode.
+
+Use NoF-compatible registered buffers, with aligned buffer addresses and
+object sizes. Verify successful writes and readback,
+and check NoF I/O plus the vsegment NoF logical-used metric to confirm the
+physical path. On the Linux test host, run the regression tests with:
+
+```bash
+cmake --build build --target vsegment_test -j
+ctest --test-dir build -R '^vsegment_test$' --output-on-failure
+```
+
 ## Roles and threads
 
 - `role=writer` starts `num_threads` rate-limited pipeline threads.

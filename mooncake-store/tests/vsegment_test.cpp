@@ -3281,6 +3281,66 @@ TEST(VSegmentServiceTest, OrdinaryPutSelectsConfiguredProfile) {
               1);
 }
 
+TEST(VSegmentServiceTest, NoFPlacementRejectsMemoryProfileAndMixedReplicas) {
+    PartitionPhysicalQuotaSnapshot quota;
+    quota.default_profile = "default";
+    quota.profile_specs = {Profile()};
+    auto service = std::make_shared<VSegmentService>(quota);
+    MasterService master;
+    master.SetVSegmentService(service);
+    ReplicateConfig config;
+    config.replica_num = 0;
+    config.nof_replica_num = 1;
+    auto result = master.TryVSegmentPutStart(
+        generate_uuid(), "nof-object", TenantId::Default(), 64, config);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+    config.replica_num = 1;
+    result = master.TryVSegmentPutStart(
+        generate_uuid(), "nof-object", TenantId::Default(), 64, config);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+}
+
+#ifdef USE_NOF
+TEST(VSegmentServiceTest, NoFUpsertAllocatesAndCommitsLogicalReplica) {
+    const auto tenant = TenantId::Default();
+    const std::string key = "nof-upsert-object";
+    const auto partition = std::to_string(cvm::KeySlot(tenant, key));
+    auto profile = Profile();
+    profile.required_medium = "nof";
+    PartitionPhysicalQuotaSnapshot quota;
+    quota.config_generation = 1;
+    quota.policy_digest = "policy";
+    quota.default_profile = "default";
+    quota.profile_specs = {profile};
+    quota.quotas = {{partition, "default", "nof",
+                     {{"nof-a", 0, 512}, {"nof-b", 0, 512}}}};
+    auto service = std::make_shared<VSegmentService>(quota);
+    ASSERT_EQ(service->AddPartition(partition, 1, Committer()), ErrorCode::OK);
+    MasterService master;
+    master.SetVSegmentService(service);
+    ReplicateConfig config;
+    config.replica_num = 0;
+    config.nof_replica_num = 1;
+    const auto client = generate_uuid();
+    tl::expected<std::vector<Replica::Descriptor>, ErrorCode> result;
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        result = master.UpsertStart(client, key, tenant, 64, config);
+        if (result || result.error() != ErrorCode::VSEGMENT_CREATING) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    ASSERT_EQ(result->size(), 1u);
+    EXPECT_TRUE(result->front().is_vsegment_replica());
+    ASSERT_TRUE(master.UpsertEnd(client, key, tenant, ReplicaType::MEMORY));
+    auto overwrite = master.UpsertStart(client, key, tenant, 64, config);
+    ASSERT_TRUE(overwrite.has_value());
+    EXPECT_TRUE(overwrite->front().is_vsegment_replica());
+    EXPECT_TRUE(master.UpsertEnd(client, key, tenant, ReplicaType::MEMORY));
+}
+#endif
+
 // ---- 自动发现：BuildDiscoveredQuotaPlan ----
 
 TEST(BuildDiscoveredQuotaPlanTest, AcceptsNonExclusiveSegmentsByDefault) {

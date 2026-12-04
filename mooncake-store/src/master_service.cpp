@@ -75,6 +75,31 @@ namespace {
 
 constexpr int kMaxTenantQuotaEvictionRetries = 2;
 
+// Replica counts select the number of logical replicas; the profile selects
+// their physical medium. Never let an explicit NoF request fall back to DRAM.
+tl::expected<size_t, ErrorCode> VSegmentReplicaCount(
+    const vsegment::VSegmentService& service, const ReplicateConfig& config) {
+    if (config.nof_replica_num == 0 && config.replica_num > 0)
+        return config.replica_num;
+    if (config.replica_num == 0 && config.nof_replica_num > 0) {
+        const auto& quota = service.quota_snapshot();
+        const auto& name = config.vsegment_profile_name.empty()
+                               ? quota.default_profile
+                               : config.vsegment_profile_name;
+        for (const auto& profile : quota.profile_specs) {
+            if (profile.name == name && profile.required_medium == "nof")
+                return config.nof_replica_num;
+        }
+        LOG(ERROR) << "NoF vsegment write requires a profile with "
+                      "required_medium=nof: profile=" << name;
+    } else {
+        LOG(ERROR) << "Unsupported vsegment replica placement: replica_num="
+                   << config.replica_num
+                   << ", nof_replica_num=" << config.nof_replica_num;
+    }
+    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+}
+
 // Per-cycle offload cap as a fraction of `offloading_queue_limit_`. Used only
 // when offload-on-evict mode is active. Defers memory eviction for at most
 // this fraction of the queue limit per BatchEvict cycle; beyond that, eviction
@@ -1004,9 +1029,8 @@ MasterService::TryVSegmentPutStart(
     const UUID& client_id, const std::string& key, const TenantId& tenant_id,
     uint64_t slice_length, const ReplicateConfig& config) {
     if (!vsegment_service_) return std::optional<PutStartResult>{};
-    if (config.replica_num == 0 || config.nof_replica_num != 0) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
+    auto replica_count = VSegmentReplicaCount(*vsegment_service_, config);
+    if (!replica_count) return tl::make_unexpected(replica_count.error());
     auto normalized = ResolveTenantIdForWrite(tenant_id);
     if (!normalized) return tl::make_unexpected(normalized.error());
     const std::string partition_id =
@@ -1023,7 +1047,7 @@ MasterService::TryVSegmentPutStart(
     }
     const auto ready = CheckVSegmentServiceability(partition_id);
     if (ready != ErrorCode::OK) return tl::make_unexpected(ready);
-    std::vector<std::string> operation_ids(config.replica_num);
+    std::vector<std::string> operation_ids(*replica_count);
     for (auto& id : operation_ids) id = UuidToString(generate_uuid());
     SpDiag::PerfPoint pt_reserve(PerfKey::MASTER_VSEG_PUT_START_RESERVE,
                                  SpDiag::PerfLevel::MODULE);
@@ -8410,11 +8434,11 @@ auto MasterService::AllocateAndInsertMetadata(
     }
 
     if (vsegment_service_) {
-        if (config.replica_num == 0 || config.nof_replica_num != 0)
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        auto replica_count = VSegmentReplicaCount(*vsegment_service_, config);
+        if (!replica_count) return tl::make_unexpected(replica_count.error());
         const std::string partition_id =
             std::to_string(cvm::KeySlot(tenant_id, key));
-        std::vector<std::string> operation_ids(config.replica_num);
+        std::vector<std::string> operation_ids(*replica_count);
         for (auto& id : operation_ids) id = UuidToString(generate_uuid());
         auto reserved = vsegment_service_->StartPutReplicasOwned(
             partition_id, operation_ids, value_length,
