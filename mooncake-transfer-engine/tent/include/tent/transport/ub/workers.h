@@ -286,6 +286,8 @@ class UbWorkers final {
     mutable std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
     std::array<std::deque<PendingSlice>, PRIO_LOW + 1> queues_;
+    std::deque<PendingSlice> deferred_;
+    uint64_t reflow_after_ns_{0};
     // Lock-free mirror of the total queue length, maintained under
     // queue_mutex_. Only the idle posting spinner reads it, as a hint; the
     // queues themselves stay authoritative and are rechecked under the lock.
