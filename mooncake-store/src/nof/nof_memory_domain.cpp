@@ -49,6 +49,21 @@ int NofCudaPin(void *provider_ctx, void *addr, size_t length,
     CUcontext ctx = nullptr;
     CUresult rc = cuPointerGetAttribute(&ctx, CU_POINTER_ATTRIBUTE_CONTEXT,
                                         reinterpret_cast<CUdeviceptr>(addr));
+    if (rc == CUDA_SUCCESS && ctx == nullptr) {
+        // VMM allocations (cuMemCreate + cuMemMap, e.g. PyTorch caching
+        // allocator or the GeForce P2P hook) have no per-pointer context
+        // bookkeeping: cuPointerGetAttribute succeeds but returns NULL.
+        // Fall back to the current context so cuMemGetAddressRange and the
+        // peer-memory registration can proceed. Normal cuMemAlloc pointers
+        // return a non-NULL context and never take this branch.
+        CUresult grc = cuCtxGetCurrent(&ctx);
+        LOG(WARNING) << "NoF CUDA provider pin: pointer context NULL (VMM "
+                     << "allocation), fallback cuCtxGetCurrent rc="
+                     << static_cast<int>(grc) << " ctx=" << ctx;
+        if (grc != CUDA_SUCCESS || ctx == nullptr) {
+            return -EIO;
+        }
+    }
     if (rc != CUDA_SUCCESS || ctx == nullptr) {
         LOG(ERROR) << "NoF CUDA provider pin: cuPointerGetAttribute failed rc="
                    << static_cast<int>(rc);

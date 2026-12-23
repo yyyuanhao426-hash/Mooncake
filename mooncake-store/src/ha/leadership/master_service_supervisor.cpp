@@ -1194,22 +1194,37 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                   }
 
                                   // ── Upgrade sequence (kStandby →
-                                  // kPrimary) ── first primary（无上游）无需
-                                  // final catch-up；有上游 primary 时才从
-                                  // standby 导出回放数据。
-                                  // PromoteStandbyAndExport 内部完成 final
-                                  // catch-up + 导出 PromotionContext，新
-                                  // primary 从它恢复。
+                                  // kPrimary) ──
+                                  // Do not infer "no upstream" from
+                                  // GetPrimaryAddress(): when the old primary
+                                  // dies and this standby is promoted to rank 0,
+                                  // it is itself the first member yet still
+                                  // holds the state replayed from the dead
+                                  // primary. Always ask the standby controller
+                                  // for its exported state; an unstarted standby
+                                  // (cold-start first primary) reports
+                                  // UNAVAILABLE_IN_CURRENT_STATUS and falls back
+                                  // to self OpLog recovery below.
                                   accept_standby_runtime_updates.store(
                                       false, std::memory_order_release);
-                                  const bool has_upstream =
-                                      !cvm_controller->GetPrimaryAddress()
-                                           .empty();
                                   PromotionContext promotion_ctx{};
-                                  if (has_upstream) {
+                                  bool export_has_state = false;
+                                  {
                                       auto ctx = standby_controller
-                                          ->PromoteStandbyAndExport();
-                                      if (!ctx) {
+                                                     ->PromoteStandbyAndExport();
+                                      if (ctx) {
+                                          export_has_state =
+                                              ctx->applied_seq_id != 0 ||
+                                              ctx->applied_cursor.last_seq !=
+                                                  0 ||
+                                              !ctx->objects.empty() ||
+                                              !ctx->segments.empty() ||
+                                              !ctx->vsegment_partitions.empty();
+                                          promotion_ctx = std::move(*ctx);
+                                      } else if (
+                                          ctx.error() !=
+                                          ErrorCode::
+                                              UNAVAILABLE_IN_CURRENT_STATUS) {
                                           EnterStandbyMode(
                                               admin_server,
                                               *standby_controller,
@@ -1222,7 +1237,6 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                           }
                                           continue;
                                       }
-                                      promotion_ctx = std::move(*ctx);
                                   }
 
                                   LOG(INFO) << "Starting serve phase (CVM "
@@ -1322,7 +1336,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                   // the service available. The batch handoff
                                   // owns its metadata in metadata_store rather
                                   // than in the legacy object vector.
-                                  if (has_upstream) {
+                                  if (export_has_state) {
                                       // As on the single-master path, never
                                       // serve after dropping object storage
                                       // obligations this promotion cannot
@@ -1383,6 +1397,13 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                           return -1;
                                       }
                                       if (*self_recovered) {
+                                          // Self-recovery materializes through
+                                          // RestoreFromStandbyStateCore directly,
+                                          // so advance the restore lifecycle to
+                                          // Ready before ActivateServing expects
+                                          // that edge.
+                                          wrapped_master_service
+                                              ->MarkReadyForServing();
                                           LOG(INFO) << "Supervisor: self OpLog "
                                                        "recovery restored "
                                                        "state before serve";

@@ -18,6 +18,10 @@ void VSegmentMetrics::SetGauges(const VSegmentGaugeValues& values) {
     available_bytes_.store(values.available_bytes);
     formed_capacity_bytes_.store(values.formed_capacity_bytes);
     formed_free_bytes_.store(values.formed_free_bytes);
+    nof_logical_used_bytes_.store(values.nof_logical_used_bytes);
+    memory_logical_used_bytes_.store(values.memory_logical_used_bytes);
+    memory_logical_capacity_bytes_.store(
+        values.memory_logical_capacity_bytes);
     reservations_.store(values.reservations);
     committed_allocations_.store(values.committed_allocations);
     pending_creations_.store(values.pending_creations);
@@ -72,6 +76,21 @@ std::string VSegmentMetrics::Serialize() const {
         << "# TYPE mooncake_vsegment_formed_free_bytes gauge\n"
         << "mooncake_vsegment_formed_free_bytes " << formed_free_bytes_.load()
         << '\n'
+        << "# HELP mooncake_vsegment_nof_logical_used_bytes Logical bytes "
+           "used by NoF-medium VSegments\n"
+        << "# TYPE mooncake_vsegment_nof_logical_used_bytes gauge\n"
+        << "mooncake_vsegment_nof_logical_used_bytes "
+        << nof_logical_used_bytes_.load() << '\n'
+        << "# HELP mooncake_vsegment_memory_logical_used_bytes Logical bytes "
+           "used by memory-medium VSegments\n"
+        << "# TYPE mooncake_vsegment_memory_logical_used_bytes gauge\n"
+        << "mooncake_vsegment_memory_logical_used_bytes "
+        << memory_logical_used_bytes_.load() << '\n'
+        << "# HELP mooncake_vsegment_memory_logical_capacity_bytes Formed "
+           "logical capacity of memory-medium VSegments\n"
+        << "# TYPE mooncake_vsegment_memory_logical_capacity_bytes gauge\n"
+        << "mooncake_vsegment_memory_logical_capacity_bytes "
+        << memory_logical_capacity_bytes_.load() << '\n'
         << "# HELP mooncake_vsegment_reservations In-flight PutStart "
            "reservations\n"
         << "# TYPE mooncake_vsegment_reservations gauge\n"

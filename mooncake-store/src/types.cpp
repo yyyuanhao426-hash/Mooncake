@@ -45,6 +45,7 @@ const std::string& toString(ErrorCode errorCode) noexcept {
         {ErrorCode::PROMOTION_ALREADY_EXISTS, "PROMOTION_ALREADY_EXISTS"},
         {ErrorCode::TRANSFER_FAIL, "TRANSFER_FAIL"},
         {ErrorCode::CHECKSUM_MISMATCH, "CHECKSUM_MISMATCH"},
+        {ErrorCode::NOF_ENDPOINT_UNAVAILABLE, "NOF_ENDPOINT_UNAVAILABLE"},
         {ErrorCode::RPC_FAIL, "RPC_FAIL"},
         {ErrorCode::RPC_TIMEOUT, "RPC_TIMEOUT"},
         {ErrorCode::ETCD_OPERATION_ERROR, "ETCD_OPERATION_ERROR"},

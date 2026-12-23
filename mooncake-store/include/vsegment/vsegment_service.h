@@ -102,6 +102,15 @@ class VSegmentService final {
                             const std::string& operation_id);
     ErrorCode ReleaseObject(const VSegmentDescriptor& replica,
                             const std::string& object_id);
+
+    // Write-path / eviction queries. An empty profile_name resolves to the
+    // quota snapshot's default profile.
+    bool IsNoFProfile(const std::string& profile_name) const;
+    bool IsNoFVSegment(const std::string& partition_id,
+                       const std::string& vsegment_id);
+    bool IsLengthWithinProfileCapacity(const std::string& profile_name,
+                                       uint64_t length) const;
+
     // Renames a committed allocation without touching its physical range: the
     // lease-holding old version keeps serving reads under the new id while
     // the replacement commits under the original allocation_id.

@@ -247,6 +247,17 @@ class MasterService {
     // quota) for the periodic "VSegment Storage" log line; returns an empty
     // string when vsegment is disabled.
     std::string GetVSegmentStorageLogLine() const;
+    // True when vsegment is either disabled or fully initialized and its pool
+    // has formed capacity. False while auto-plan is waiting to publish or the
+    // background init / first reconcile sweep is still running, so /health does
+    // not advertise readiness before writes can succeed.
+    [[nodiscard]] bool IsVSegmentReadyForTraffic() const;
+    // True while vsegment is expected/initializing; PutStart returns the
+    // retryable VSEGMENT_SERVICE_NOT_READY instead of falling back to classic
+    // allocation and failing with NO_AVAILABLE_HANDLE.
+    [[nodiscard]] bool IsVSegmentInitializingForTraffic() const;
+    // Human-readable vsegment init state for health diagnostics.
+    [[nodiscard]] std::string GetVSegmentInitStateName() const;
     void SetVSegmentService(
         std::shared_ptr<vsegment::VSegmentService> service) {
         vsegment_service_ = std::move(service);
@@ -266,6 +277,10 @@ class MasterService {
     // vsegments).
     std::vector<VSegmentLayoutEntry> BuildVSegmentLayoutTable(
         const std::vector<std::pair<std::string, std::string>>& vsegments);
+    // Resolves one vsegment member to its runtime location: registered memory
+    // segment first, then mounted NoF segment (descriptor io_alignment=4096).
+    std::optional<VSegmentLayoutMember> ResolveVSegmentLayoutMember(
+        const std::string& segment_id);
     // Attaches the runtime layout table for the vsegment replicas contained in
     // `response`. No-op when the response has no vsegment replica or when the
     // table cannot be resolved (best-effort; hard-C clients reject a
@@ -1468,7 +1483,16 @@ class MasterService {
         size_t chunk_object_count,
         std::optional<ReplicaID> expected_max_replica_id,
         const WeightMetadataSnapshot* legacy_weight_metadata,
-        bool skip_existing_objects = false);
+        bool skip_existing_objects = false,
+        bool rejournal_restored_state = false);
+
+    // Re-journal the inherited promotion state into this master's own
+    // per-master OpLog stream so a later restart/self-recovery (or a
+    // downstream standby) sees the state that was only present in the
+    // previous primary's stream.
+    tl::expected<void, ErrorCode> RejournalPromotedStateToOwnOpLog(
+        const std::vector<std::pair<TenantId, route::ObjectRef>>& installed,
+        const std::vector<StandbySegmentInfo>& segments);
 
     // Tolerant legacy snapshot restore (#3760), one phase per method so each
     // stays single-purpose.
@@ -1529,6 +1553,19 @@ class MasterService {
     void BatchEvict(double evict_ratio_target, double evict_ratio_lowerbound);
     void NoFBatchEvict(double evict_ratio_target,
                        double evict_ratio_lowerbound);
+    // Total NoF bytes in use: classic NoF allocations plus NoF-medium vsegment
+    // logical usage. Used to size NoF eviction bursts and watermarks.
+    uint64_t CurrentNoFUsedBytesForEviction();
+    // Total capacity of all mounted OK NoF segments. Derived from the mounted
+    // segment snapshot instead of StorageUsageTracker so multi-segment pools
+    // (vsegment members) always size watermarks against the full pool.
+    uint64_t CurrentNoFCapacityBytesForEviction();
+    // Schedules background eviction when a vsegment PutStart fails because the
+    // pool is full for a profile whose per-object capacity could fit the write.
+    void MaybeScheduleEvictionForVSegmentFailure(const std::string& partition_id,
+                                                 const std::string& profile_name,
+                                                 uint64_t length,
+                                                 ErrorCode error);
     using NamespaceEvictionResult = StoreControl::EvictionResult;
     // Evicts memory replicas of one namespace's objects, oldest lease first,
     // until `target_bytes` are freed or nothing more qualifies (see
@@ -1630,7 +1667,15 @@ class MasterService {
         return std::make_unique<metadata::Namespace>(
             tenant_id, policy_,
             policy_ == nullptr ? nullptr
-                               : policy_->OnNamespaceCreated(tenant_id));
+                               : policy_->OnNamespaceCreated(tenant_id),
+            // Memory eviction must also rank memory-medium vsegment replicas.
+            // File completed classic memory replicas and memory-medium vsegment
+            // replicas here; NoF-medium vsegment replicas stay out of this
+            // index (they are reclaimed by the NoF runner).
+            std::make_unique<metadata::LeaseEvictionIndex>(
+                [this](const Replica& replica) {
+                    return IsMemoryEvictionIndexReplica(replica);
+                }));
     }};
     MasterStoreBackend weight_backend_{*this};
     tl::expected<void, ErrorCode> RemoveObject(const std::string& key,
@@ -1694,6 +1739,12 @@ class MasterService {
     void ReleaseVSegmentReplicaState(
         const ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& pred_fn);
+    // True when the replica is a vsegment on a NoF-medium profile.
+    bool IsNoFVSegmentReplica(const Replica& replica) const;
+    // Replica kinds that memory eviction may take and the lease eviction index
+    // therefore files: completed classic memory replicas and completed
+    // memory-medium vsegment replicas (NoF-medium vsegments excluded).
+    bool IsMemoryEvictionIndexReplica(const Replica& replica) const;
     size_t EraseReplicasWithCacheTotalAccounting(
         ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& pred_fn,
@@ -2096,6 +2147,11 @@ class MasterService {
     // starts.
     struct MemoryEviction;
     std::unique_ptr<MemoryEviction> memory_eviction_;
+    // NoF-media eviction, built in the same style as MemoryEviction: policy,
+    // reclaimers, observers and a NoF-specific runner (pure vsegment objects
+    // are not filed by LeaseEvictionIndex, so the runner scans namespaces).
+    struct NoFEviction;
+    std::unique_ptr<NoFEviction> nof_eviction_;
     struct KvcsDfsEviction;
     std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
 
@@ -2728,7 +2784,14 @@ class MasterService {
     // <seg_id> 同步到 etcd，CvmHttpServer 据此聚合出 segment 视图。仅在 etcd
     // HA backend 下生效，其余场景为空操作。
     void PublishSegmentOwnerForCvm(const Segment& segment);
-    void RemoveSegmentOwnerForCvm(const UUID& segment_id);
+    // NoF 段挂载后发布中立描述符 + 挂载记录（medium="NoF"），使 planner 能发现
+    // 并生成 NoF profile/quota（NOF-246 结论 A）。
+    void PublishNoFSegmentOwnerForCvm(const NoFSegment& segment);
+    // keep_descriptor=true：仅删除本 master 的挂载记录，保留 etcd 中立描述符。
+    // 供 NoF 心跳卸载使用：vsegment quota snapshot 以 segment_id 固定引用物理段，
+    // 恢复重注册需按 te_endpoint 复用旧 descriptor id 才能与快照对齐。
+    void RemoveSegmentOwnerForCvm(const UUID& segment_id,
+                                  bool keep_descriptor = false);
     // 方案一 A（代际替换）：worker 每次进程启动都以新 client_id 重挂段。
     // stale_evict_thread_ drain 时调用本方法（MountSegment 尾部经
     // EnqueueStaleGenerationEvict 异步入队，见下方），在「同 segment_name

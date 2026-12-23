@@ -442,6 +442,8 @@ class WrappedMasterService {
     // quota). Forwarded for the periodic VSegment Storage log; empty when
     // vsegment is disabled.
     std::string GetVSegmentStorageLogLine() const;
+    bool IsVSegmentReadyForTraffic() const;
+    std::string GetVSegmentInitStateName() const;
 
     // Inter-master allocation forwarding (CVM plan B): allocate memory
     // replicas in this submaster's locally mounted segments on behalf of a

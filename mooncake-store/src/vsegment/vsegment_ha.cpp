@@ -1,14 +1,49 @@
 #include "vsegment/vsegment_ha.h"
 
 #include <algorithm>
+#include <cstring>
 #include <mutex>
 #include <unordered_set>
 
 #include "master_perf.h"
 #include "mooncake_logging.h"
+#include "common/zstd_util.h"
 
 namespace mooncake::vsegment {
 namespace {
+
+// A single etcd request defaults to --max-request-bytes=1.5MiB and the batch
+// JSON base64-encodes the payload, so keep the compressed snapshot well below
+// that. Full checkpoints grow with in-flight operations; compression keeps the
+// common case far under this cap and an oversized record fails explicitly
+// instead of being silently dropped.
+constexpr size_t kVSegmentStatePayloadLimit = 768 * 1024;
+constexpr size_t kVSegmentStateMaxDecompressedSize = 64 * 1024 * 1024;
+
+bool IsZstdFrame(const std::string& payload) {
+    static constexpr unsigned char kZstdMagic[4] = {0x28, 0xB5, 0x2F, 0xFD};
+    return payload.size() >= sizeof(kZstdMagic) &&
+           std::memcmp(payload.data(), kZstdMagic, sizeof(kZstdMagic)) == 0;
+}
+
+// New records are zstd-compressed JSON; legacy records are plain JSON.
+bool DecodeVSegmentPayload(const std::string& payload, std::string* json,
+                           std::string* detail) {
+    if (!IsZstdFrame(payload)) {
+        *json = payload;
+        return true;
+    }
+    try {
+        auto bytes = zstd_decompress(
+            reinterpret_cast<const uint8_t*>(payload.data()), payload.size(),
+            kVSegmentStateMaxDecompressedSize);
+        json->assign(bytes.begin(), bytes.end());
+        return true;
+    } catch (const std::exception& error) {
+        if (detail != nullptr) *detail = error.what();
+        return false;
+    }
+}
 
 bool SameState(const VSegmentStateSnapshot& left,
                const VSegmentStateSnapshot& right) {
@@ -141,10 +176,38 @@ ErrorCode OrderedOpLogVSegmentCommitter::CommitDeferred(
     pt_serialize.Start();
     std::string payload;
     struct_json::to_json(record, payload);
+    std::string encoded;
+    try {
+        auto compressed = zstd_compress(payload, 3);
+        encoded.assign(compressed.begin(), compressed.end());
+    } catch (const std::exception& error) {
+        if (detail) *detail = error.what();
+        pt_serialize.End(-1);
+        return ErrorCode::INVALID_PARAMS;
+    }
+    if (encoded.size() > kVSegmentStatePayloadLimit) {
+        if (detail)
+            *detail = "vsegment state payload too large: json=" +
+                      std::to_string(payload.size()) +
+                      " compressed=" + std::to_string(encoded.size()) +
+                      " limit=" + std::to_string(kVSegmentStatePayloadLimit);
+        pt_serialize.End(-1);
+        return ErrorCode::INVALID_PARAMS;
+    }
+    if (record.full_state) {
+        // Full checkpoints are rewritten after restarts / revision jumps and
+        // are the only records large enough to approach the etcd value limit.
+        LOG(INFO) << "vsegment_full_state_commit partition_id="
+                  << state.partition_id << " revision="
+                  << state.metadata_revision
+                  << " operations=" << state.operation_vsegments.size()
+                  << " json_bytes=" << payload.size()
+                  << " compressed_bytes=" << encoded.size();
+    }
     OpLogEntry entry;
     entry.op_type = OpType::VSEGMENT_STATE;
     entry.object_key = state.partition_id;
-    entry.payload = std::move(payload);
+    entry.payload = std::move(encoded);
     entry.checksum = ComputeOpLogChecksum(entry.payload);
     std::string validation_detail;
     if (!ValidateOpLogEntrySize(entry, &validation_detail)) {
@@ -292,8 +355,12 @@ ErrorCode ReplayVSegmentState(
             return ErrorCode::CHECKSUM_MISMATCH;
         }
         VSegmentOpLogRecord record;
+        std::string json;
+        if (!DecodeVSegmentPayload(entry.payload, &json, detail)) {
+            return ErrorCode::INVALID_PARAMS;
+        }
         try {
-            struct_json::from_json(record, entry.payload);
+            struct_json::from_json(record, json);
         } catch (const std::exception& error) {
             if (detail) *detail = error.what();
             return ErrorCode::INVALID_PARAMS;
@@ -352,8 +419,12 @@ ErrorCode ApplyVSegmentStateEntry(
         return ErrorCode::INVALID_PARAMS;
     }
     VSegmentOpLogRecord record;
+    std::string json;
+    if (!DecodeVSegmentPayload(entry.payload, &json, detail)) {
+        return ErrorCode::INVALID_PARAMS;
+    }
     try {
-        struct_json::from_json(record, entry.payload);
+        struct_json::from_json(record, json);
     } catch (const std::exception& error) {
         if (detail) *detail = error.what();
         return ErrorCode::INVALID_PARAMS;

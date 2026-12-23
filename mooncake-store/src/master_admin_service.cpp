@@ -363,12 +363,18 @@ bool MasterAdminServer::Start() {
                 std::vector<std::string> pieces;
                 if (overview) {
                     std::ostringstream header;
+                    const bool vsegment_ready =
+                        snapshot.service
+                            ? snapshot.service->IsVSegmentReadyForTraffic()
+                            : true;
                     header << "role="
                            << ha::MasterRuntimeRoleToString(snapshot.state)
                            << ", state="
                            << ha::MasterRuntimeStateToString(snapshot.state)
                            << ", service_ready="
-                           << (snapshot.service_available ? "true" : "false");
+                           << (snapshot.service_available && vsegment_ready
+                                   ? "true"
+                                   : "false");
                     pieces.push_back(header.str());
                 }
                 pieces.push_back(
@@ -603,9 +609,13 @@ std::string MasterAdminServer::BuildMetricsSummaryText() const {
     RefreshStorageMetrics();
     const auto snapshot = SnapshotState();
     std::ostringstream oss;
+    const bool vsegment_ready =
+        snapshot.service ? snapshot.service->IsVSegmentReadyForTraffic() : true;
+    const bool service_ready = snapshot.service_available && vsegment_ready;
     oss << "role=" << ha::MasterRuntimeRoleToString(snapshot.state)
         << ", state=" << ha::MasterRuntimeStateToString(snapshot.state)
-        << ", service_ready=" << (snapshot.service_available ? "true" : "false")
+        << ", service_ready=" << (service_ready ? "true" : "false")
+        << ", vsegment_ready=" << (vsegment_ready ? "true" : "false")
         << ", master={" << MasterMetricManager::instance().get_summary_string()
         << "}, ha={" << HAMetricManager::instance().get_summary_string() << "}";
     // Skip this section when vsegment is disabled (no writable capacity) to
@@ -640,11 +650,13 @@ struct HttpHealthResponse {
     std::string role;
     std::string ha_state;
     bool service_ready{false};
+    bool vsegment_ready{false};
+    std::string vsegment_state;
     std::optional<std::string> leader_address;
     std::optional<uint64_t> view_version;
 };
 YLT_REFL(HttpHealthResponse, status, role, ha_state, service_ready,
-         leader_address, view_version);
+         vsegment_ready, vsegment_state, leader_address, view_version);
 
 void MasterAdminServer::HandleHealth(coro_http::coro_http_request&,
                                      coro_http::coro_http_response& resp) {
@@ -653,7 +665,15 @@ void MasterAdminServer::HandleHealth(coro_http::coro_http_request&,
     payload.status = "ok";
     payload.role = ha::MasterRuntimeRoleToString(snapshot.state);
     payload.ha_state = ha::MasterRuntimeStateToString(snapshot.state);
-    payload.service_ready = snapshot.service_available;
+    // The service plane being active is not enough when vsegment is enabled:
+    // its pool must have published quota and formed writable capacity before
+    // writes can succeed.
+    payload.vsegment_ready =
+        snapshot.service ? snapshot.service->IsVSegmentReadyForTraffic() : true;
+    payload.vsegment_state =
+        snapshot.service ? snapshot.service->GetVSegmentInitStateName()
+                         : "idle";
+    payload.service_ready = snapshot.service_available && payload.vsegment_ready;
     if (snapshot.leader_view.has_value()) {
         payload.leader_address = snapshot.leader_view->leader_address;
         payload.view_version = snapshot.leader_view->view_version;

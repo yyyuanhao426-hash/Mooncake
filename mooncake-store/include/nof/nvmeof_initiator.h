@@ -103,6 +103,10 @@ class NVMeoFInitiator {
     // kInvalidBlockSize on invalid handle.
     virtual uint32_t GetBlockSize(const NofSegmentHandle* handle) = 0;
 
+    // Number of explicit controller-attach retries performed so far
+    // (monotonic, process lifetime). Backends without attach retry return 0.
+    virtual uint64_t AttachRetryCount() const { return 0; }
+
     // Submit one I/O.
     //
     // @pre buffer/byte_offset/byte_length are block-size aligned (interface
