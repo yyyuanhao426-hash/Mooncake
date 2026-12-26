@@ -3343,7 +3343,8 @@ int main(int argc, char* argv[]) {
         LOG(ERROR) << path_error;
         return 1;
     }
-    if (gpu_config.use_gpu_buffer && FLAGS_nof_replica_num > 0) {
+    if (gpu_config.use_gpu_buffer && FLAGS_nof_replica_num > 0 &&
+        gpu_config.mode != "staging") {
         const auto byte_limit = [](const char* name, uint64_t default_value) {
             const char* raw = std::getenv(name);
             if (!raw) return default_value;

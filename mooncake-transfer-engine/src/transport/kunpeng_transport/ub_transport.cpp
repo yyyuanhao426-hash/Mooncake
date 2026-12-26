@@ -67,6 +67,11 @@ size_t getUbStagingPoolSize() {
     }();
     return pool_size;
 }
+
+bool stagingPoolPinRequested() {
+    const char* env = std::getenv("MC_UB_STAGING_POOL_PIN");
+    return env != nullptr && std::string(env) == "1";
+}
 }  // namespace
 
 UbTransport::UbTransport(UB_ENDPOINT_TYPE endpoint_type)
@@ -78,6 +83,17 @@ UbTransport::~UbTransport() {
 #endif
     if (staging_pool_base_) {
         unregisterLocalMemory(staging_pool_base_, true);
+#if defined(USE_CUDA)
+        if (staging_pool_pinned_) {
+            cudaError_t err = cudaHostUnregister(staging_pool_base_);
+            if (err != cudaSuccess) {
+                LOG(WARNING) << "UbTransport: cudaHostUnregister staging pool "
+                                "failed: "
+                             << cudaGetErrorString(err);
+            }
+            staging_pool_pinned_ = false;
+        }
+#endif
         ub_free_memory(staging_pool_base_);
         staging_pool_base_ = nullptr;
         staging_pool_size_ = 0;
@@ -260,6 +276,24 @@ Status UbTransport::acquireStaging(size_t size, StagingLease& lease) {
         }
         LOG(INFO) << "UbTransport: registered CPU staging pool base="
                   << staging_pool_base_ << " size=" << staging_pool_size_;
+#if defined(USE_CUDA)
+        if (stagingPoolPinRequested()) {
+            cudaError_t err = cudaHostRegister(
+                staging_pool_base_, staging_pool_size_,
+                cudaHostRegisterPortable);
+            if (err == cudaSuccess) {
+                staging_pool_pinned_ = true;
+                LOG(INFO) << "UbTransport: cudaHostRegister staging pool OK "
+                             "size="
+                          << staging_pool_size_;
+            } else {
+                LOG(WARNING) << "UbTransport: cudaHostRegister staging pool "
+                                "failed: "
+                             << cudaGetErrorString(err)
+                             << ", continuing with pageable memory";
+            }
+        }
+#endif
     }
 
     for (auto it = staging_free_list_.begin(); it != staging_free_list_.end();
