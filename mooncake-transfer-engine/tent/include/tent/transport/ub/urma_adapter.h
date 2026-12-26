@@ -15,10 +15,12 @@
 #ifndef TENT_TRANSPORT_UB_URMA_ADAPTER_H_
 #define TENT_TRANSPORT_UB_URMA_ADAPTER_H_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "tent/common/status.h"
@@ -42,6 +44,9 @@ struct DeviceCapabilities {
     uint32_t max_write_size = 0;
     uint32_t feature_flags = 0;
     uint16_t transport_modes = 0;
+    uint32_t max_recv_sge = 0;
+    uint32_t rm_tp_cap = 0;
+    std::array<uint32_t, 16> priority_tp_type_masks{};
 };
 
 // One DeviceInfo represents one native URMA device/EID pair. A native device
@@ -152,6 +157,8 @@ class Jetty : public OpaqueHandle {
    public:
     [[nodiscard]] virtual uint32_t id() const noexcept = 0;
     [[nodiscard]] virtual uint32_t uasid() const noexcept = 0;
+    using Paths = std::vector<std::pair<std::string, std::string>>;
+    virtual Paths boundRmPaths() const { return {}; }
 };
 
 using ContextPtr = std::shared_ptr<Context>;
@@ -188,6 +195,7 @@ struct JettyOptions {
     uint8_t max_sge = 1;
     uint8_t rnr_retry = 7;
     uint8_t error_timeout = 17;
+    bool rotate_jfc{false};
 };
 
 struct RemoteJettyInfo {
@@ -198,6 +206,9 @@ struct RemoteJettyInfo {
     TransportMode transport_mode = TransportMode::kRc;
     // Hex-encoded variable-length urma_get_rjetty provider context.
     std::string context;
+    Jetty::Paths rm_paths;
+    // Same endpoint generation, identical target descriptor and path set.
+    JettyPtr same_target;
 };
 
 enum class Operation : uint8_t {
@@ -222,6 +233,10 @@ struct WorkRequest {
     bool chip_affinity = false;
     uint8_t src_chip_id = 0xff;
     uint8_t dst_chip_id = 0xff;
+    // Optional RM hints for the already formed WR. No task ownership.
+    uint64_t deadline_ns{};
+    std::vector<uint8_t> physical_ranks{};
+    bool defer_on_pressure{false};
 };
 
 enum class CompletionCategory : uint8_t {
@@ -242,6 +257,8 @@ struct Completion {
     // Native Jetty ID that produced the completion. This is also populated
     // for entity-level flush markers whose token is deliberately zero.
     uint32_t local_jetty_id = 0;
+    bool not_executed{false};
+    bool execution_unknown{false};
 };
 
 // Pure, injectable URMA boundary. It deliberately does not know about TENT
@@ -294,6 +311,10 @@ class UrmaAdapter {
                                       std::string& context) = 0;
     virtual Status bindJetty(const JettyPtr& jetty,
                              const RemoteJettyInfo& remote) = 0;
+    // Revisit unresolved physical paths of the same peer generation.
+    virtual Status refreshJetty(const JettyPtr&, const RemoteJettyInfo&) {
+        return Status::OK();
+    }
     virtual Status unbindJetty(const JettyPtr& jetty) = 0;
     virtual Status resetJetty(const JettyPtr& jetty) = 0;
 

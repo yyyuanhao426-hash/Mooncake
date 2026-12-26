@@ -1,0 +1,1559 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Mooncake · 全流程日志设计</title>
+<style>
+:root{--ink:#17273e;--muted:#52657b;--line:#d9e2ec;--brand:#075e68;--soft:#ecf7f5;--blue:#2452b4;--nav:#122237;--mono:Consolas,"SFMono-Regular","Liberation Mono",monospace;--side:248px;--bar:66px}
+*{box-sizing:border-box}
+body{margin:0;background:#f5f7fa;color:var(--ink);font:15px/1.65 "Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif}
+button,input{font:inherit;color:inherit}button{cursor:pointer;background:none;border:0;padding:0}button,a{touch-action:manipulation}
+button:focus-visible,a:focus-visible,summary:focus-visible,input:focus-visible{outline:3px solid #16a998;outline-offset:3px}
+svg{vertical-align:middle;flex-shrink:0}
+a{color:var(--brand);text-underline-offset:3px}h1,h2,h3,p,pre,ol{margin:0}h1,h2,h3{line-height:1.35;letter-spacing:-.025em}
+h1{font-size:clamp(26px,2.4vw,35px)}h2{font-size:19px}h3{font-size:16px}
+code,kbd,.mono,pre{font-family:var(--mono)}code{font-size: .94em;overflow-wrap:anywhere}
+small{font-size:12px}#side{position:fixed;inset:0 auto 0 0;width:var(--side);background:var(--nav);color:#d5dfed;z-index:10;display:flex;flex-direction:column}
+.logo,.row,.bar,.actions,.tag,.eyebrow,.source,.barbtn,.linehead,.searchbox,.top,.brand,.linkrow{display:flex;align-items:center;gap:9px}
+.logo{padding:25px 22px 24px;color:white;gap:13px}
+.logo strong{display:block;font:650 20px/1.15 "Segoe UI",sans-serif;letter-spacing:-.6px}
+.logo small{display:block;color:#bacadb;letter-spacing:.15em;margin-top:4px}
+#nav{overflow-y:auto;scrollbar-width:thin;scrollbar-color:#385069 transparent;padding:0 14px 20px;flex:1}
+#nav button{display:flex;align-items:center;text-align:left;width:100%;gap:11px;padding:9px 12px;font-size:14px;margin:2px 0;border-radius:7px;line-height:1.45;min-height:38px}
+#nav button:hover{background:#203651;color:white}
+#nav .cur{color:#ecfffb;background:#1a4851;box-shadow:inset 3px 0 #55d6bc;font-weight:600}
+#nav button span{color:#8fa7c1;font:12px var(--mono)}
+#nav .cur span{color:#77ddca}
+#nav h3{display:flex;align-items:center;justify-content:space-between;font:600 11px "Segoe UI",sans-serif;letter-spacing:1.55px;color:#85a1be;text-transform:uppercase;padding:0 10px;margin:24px 0 9px}
+#nav h3 b{font-weight:500;letter-spacing:0}
+.version{padding:17px 24px 19px;border-top:1px solid #2a3c50;font:12px/1.6 var(--mono);color:#b9cadd}.version b{color:#86dfcc;font-weight:500}
+main{margin-left:var(--side);min-height:100vh}
+.bar{height:var(--bar);background:white;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:4;padding:0 clamp(20px,3vw,52px);justify-content:space-between}
+.crumb{font-size:14px;color:#52657b}.crumb b{color:var(--ink);font-weight:600}.crumb i{margin:0 10px;color:#92a2b6;font-style:normal}
+.barbtn{padding:6px 10px;font-size:14px;gap:6px;color:var(--muted);border-radius:6px;white-space:nowrap}
+.barbtn:hover,.linkrow:hover{color:var(--brand);background:var(--soft)}
+#find{font-size:13px;width:clamp(225px,24vw,360px);padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:#f8fafc;color:#65778c}
+#find kbd{margin-left:auto;font-size:12px;border:1px solid #cfd8e3;padding:0 6px;line-height:20px;border-radius:4px;background:#fff}
+#menu,#shade{display:none}
+#view{margin:auto;max-width:1310px;padding:30px clamp(20px,3vw,52px) 40px}
+.hero{position:relative;margin-bottom:23px}.hero p{margin-top:9px;color:var(--muted);max-width:840px}
+.eyebrow{font:600 12px/1.5 var(--mono);letter-spacing:.06em;color:var(--brand);margin-bottom:9px;text-transform:uppercase}
+.eyebrow:before{content:"";width:20px;height:2px;background:#149883}
+.tag{display:inline-flex;gap:5px;font-size:12px;line-height:1.5;white-space:nowrap;font-weight:600;background:#edf1f6;color:#486078;padding:3px 8px;border-radius:5px}
+.INFO{color:#2255ac;background:#e9f1ff}.WARNING{color:#915215;background:#fff2d8}.ERROR{color:#b12e3a;background:#ffe9e9}.FATAL{color:white;background:#7f253d}.V1{color:#6d43b1;background:#f2ebff}
+.now{color:#05685d;background:#e1f5ee}.idea{color:#6942a2;background:#f0e9fe}
+.card,.levels,.api{border:1px solid var(--line);border-radius:13px;background:white;overflow:hidden;box-shadow:0 3px 6px #152f4803}
+.levels{display:grid;grid-template-columns:repeat(4,1fr);margin-bottom:12px}
+.levels>div{padding:19px 20px 18px;border-left:1px solid var(--line);border-top:3px solid var(--c)}
+.levels>div:first-child{border-left:none}.levels b{font:700 17px var(--mono);color:var(--c)}.levels span{float:right;color:#8795a6;font:13px var(--mono);padding-top:3px}.levels p{margin-top:6px;font-size:14px}
+.hint,.foot,.tip{color:var(--muted);font-size:13px}.tip{padding:13px 16px;background:#e7f4f2;border-left:3px solid #20887f;border-radius:0 7px 7px 0;color:#1d5358}
+.top{justify-content:space-between;margin:27px 0 13px;flex-wrap:wrap}
+.apirow{display:grid;grid-template-columns:1.15fr 1.1fr 1.6fr;gap:18px;padding:13px 20px;border-top:1px solid #e3e9f0;align-items:center;font-size:14px;overflow-wrap:anywhere}
+.apirow:first-child{border:0;background:#ecf1f7;color:#51667b;font-size:13px;padding-block:10px}
+.apirow b{font:600 14px var(--mono);color:#0e656a}
+.apirow code{white-space:pre-wrap;color:#2a425d;font-size:13px}.apirow div:last-child{color:#42556b}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.quick{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.quick button{background:#fff;text-align:left;border:1px solid var(--line);border-radius:10px;padding:15px}
+.quick b{display:flex;align-items:center;justify-content:space-between;font-size:15px}
+.quick span{display:block;font:12px/1.5 var(--mono);margin-top:6px;color:var(--muted);overflow-wrap:anywhere}
+.quick button:hover{border-color:#4a9892;background:#f7fffd}
+.quick button svg{color:var(--brand)}
+details{margin-top:14px;padding:12px 17px;border:1px solid var(--line);background:#fff;border-radius:9px;font-size:14px}
+summary{cursor:pointer;color:var(--brand);font-weight:600}details p{margin:8px 0}
+.tools{display:flex;align-items:center;gap:10px;margin:16px 0 12px;justify-content:space-between;flex-wrap:wrap}
+.keys{font:13px/1.6 var(--mono);color:#355267;overflow-wrap:anywhere}
+.flow{margin-top:46px;border-top:1px solid #cddae6;padding-top:30px;scroll-margin-top:var(--bar)}
+.flow .hero{margin-bottom:14px}
+#home{scroll-margin-top:calc(var(--bar) + 40px)}
+#home\/api,.apirow{scroll-margin-top:calc(var(--bar) + 14px)}
+#progress{position:absolute;bottom:-1px;left:0;width:100%;height:3px;background:#14877d;transform-origin:left;transform:scaleX(0)}
+.steps{position:sticky;top:var(--bar);z-index:2;display:flex;gap:6px;overflow:auto;scrollbar-width:thin;scrollbar-color:#b2c5d5 transparent;background:#f5f7fa;padding:9px 0;border-bottom:1px solid #d7e2ed}
+.step{display:flex;align-items:center;justify-content:center;gap:7px;text-decoration:none;color:#39526c;background:white;border:1px solid #d5dfeb;border-radius:8px;flex:1 0 auto;padding:8px 10px;font-size:14px;font-weight:600;line-height:1.4}
+.step small{display:flex;align-items:center;gap:5px;font:12px var(--mono);color:#65778c}
+.step small:before{content:"";height:7px;width:7px;background:#169783;border-radius:100%}
+.step.proposed small:before{background:#9160cc}
+.step:hover{border-color:#228578}.step[aria-current]{border-color:#07796d;background:#e6f6f1;color:#075e56}
+.step[aria-current] small{color:#066159}
+.point{scroll-margin-top:calc(var(--bar) + 78px)}
+.point:target{border-color:#7db9b2}
+#topLink{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;color:var(--muted);font-size:18px;text-decoration:none;border-radius:6px}
+#topLink:hover{background:var(--soft);color:var(--brand)}
+.legend{display:flex;align-items:center;gap:12px;font-size:12px;color:var(--muted);flex-wrap:wrap}
+.legend i{display:inline-block;width:7px;height:7px;border-radius:50%;background:#169783;margin-right:5px}.legend i.purple{background:#9160cc}
+.point{margin-top:17px}.pad{padding:20px 23px}.point .row{flex-wrap:wrap}.num{font:600 14px var(--mono);color:var(--brand)}
+.point h2{font-size:20px}.pos{margin:10px 0 9px;color:#3b526a;font-size:15px}
+.source{flex-wrap:wrap;color:var(--brand);font:13px/1.6 var(--mono);word-break:break-all;gap:6px}
+.source a{display:inline-flex;align-items:center;gap:4px}.source a:not(:hover){text-decoration:none}.source a:last-child{color:#52657b}
+.linehead{justify-content:space-between;color:#52647b;font-size:13px;font-weight:600;margin-bottom:9px}
+.copy{display:flex;align-items:center;gap:5px;font-weight:400;font-size:12px;color:inherit;padding:2px 7px;border-radius:4px;border:1px solid #d3deea}.copy:hover{color:#08766b}
+.term{margin:0 22px;padding:14px 17px 18px;border-radius:9px;background:#102338;color:#e5f0ff}
+.term .linehead{color:#add1e5}.term .copy{border-color:#3c536e}.term .copy:hover{color:#92f3dd}
+pre{margin:0;font:13px/1.67 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4}
+.term pre{font-size:14px}.term em{color:#80e2c9;font-style:normal}
+.explain{gap:25px;font-size:14px}.explain h3{font-size:14px;color:#096c62;margin-bottom:6px}.explain div+div{border-left:1px solid var(--line);padding-left:23px}
+.explain div+div h3{color:#896020}
+.srcblock{background:#f7f9fc;border-top:1px solid var(--line);padding:14px 22px 17px}
+.srcblock pre{color:#274560}.srcblock pre i{color:#006656;font-style:normal}.srcblock pre b{color:#7841b0}
+.srcblock summary{font-size:13px}.srcblock details{padding:8px 13px}.srcblock details pre{margin-top:9px}
+.foot{margin-top:24px;padding-top:16px;border-top:1px solid var(--line);display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.foot a{display:flex;align-items:center;gap:6px;font-weight:600;text-decoration:none}
+dialog{padding:0;border:none;border-radius:15px;color:var(--ink);width:min(710px,94vw);box-shadow:0 14px 100px #0a22374d;margin:10vh auto auto}
+dialog::backdrop{background:#10233b78;backdrop-filter:blur(3px)}
+.searchbox{padding:16px 20px;border-bottom:1px solid var(--line)}
+.searchbox input{flex:1;min-width:0;background:white;outline:none;border:0;font-size:16px}
+#results{overflow:auto;max-height:58vh;padding:10px}#results>p{padding:5px 11px;font-size:13px;color:#52647b}
+.hit{display:block;width:100%;text-align:left;padding:12px;border-radius:7px}.hit:hover,.hit:focus{background:#eef7f6}.hit .tag{margin-right:8px}.hit b{font-size:14px}
+.hit code{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted);margin-top:5px;font-size:12px}
+mark{background:#ffebac}#msg{position:fixed;bottom:25px;right:28px;color:#fff;background:#14585b;border-radius:9px;padding:10px 19px;display:none;z-index:20}
+@media(max-width:1200px){:root{--side:220px}.levels>div{padding:16px}.apirow{gap:12px;padding-inline:16px}#nav button{padding-inline:9px}}
+@media(max-width:960px){:root{--side:0px;--bar:58px}#menu{display:flex;padding-left:0}#side{width:247px;transform:translateX(-105%)}.opened #side{transform:none}.opened #shade{display:block;position:fixed;inset:0;background:#12223766;z-index:8}.crumb i{display:none}.crumb{font-size:0}.crumb b{font-size:14px}.quick{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:680px){#view{padding:22px 14px}.bar{padding:0 15px}.actions{gap:3px}.crumb b{font-size:13px}#find{width:auto;background:white;border:0}#find span,#find kbd,.printlabel{display:none}.levels{grid-template-columns:1fr 1fr}.levels>div{padding:13px}.levels p{font-size:13px}.apirow{grid-template-columns:1fr;gap:5px}.apirow:first-child{display:none}.apirow:nth-child(2){border:none}.apirow code{display:block;background:#f1f5f9;padding:6px;border-radius:4px}.step{font-size:13px;gap:5px}.flow{margin-top:28px;padding-top:22px}.cols{grid-template-columns:1fr;gap:15px}.explain div+div{border-left:0;border-top:1px solid var(--line);padding:12px 0 0}.pad,.srcblock{padding:15px}.term{margin:0 12px;padding:12px}.term pre,pre{font-size:12px;line-height:1.7}.quick{grid-template-columns:1fr}.point h2{font-size:18px}.source a:last-child,.source span{display:none}.keys{font-size:12px}.point .row{gap:6px}.tools{gap:8px}.linehead{font-size:12px}.foot{font-size:12px}}
+@media print{body,main{background:white;margin:0}#side,.bar,.copy,.steps,.foot,.quick,.jumpTitle,dialog,#msg{display:none!important}#view{padding:0;max-width:none}.point,.apirow,.levels,.tip{break-inside:avoid}.flow{margin:0;border:0;break-before:page}.hero,.tools{break-after:avoid}.point:target{border-color:var(--line)}.term{color:#102338;background:#f1f5f9;border:1px solid #ddd}.term em,.term .linehead{color:#17544d}.source a:last-child{display:none}body,.pos,.explain{font-size:11px}pre,.term pre{font-size:10px}.pad,.srcblock{padding:12px}.term{margin:0 12px;padding:10px}.apirow{font-size:11px}.point{box-shadow:none}.level{font-size:10px}h1{font-size:23px}h2,.point h2{font-size:15px}.card{overflow:visible}}
+.extend{color:#8a5214;background:#fff0d9}
+.step.enhanced small:before,.legend i.amber{background:#d28a26}
+.target{scroll-margin-top:calc(var(--bar) + 16px)}
+.designnav,.pins,.goto{display:flex;gap:7px;flex-wrap:wrap;align-items:center}
+.designnav{gap:12px 22px;margin:-4px 0 18px}
+.designnav a,.pins a,.backlog a,.goto a{text-decoration:none;font-weight:600}
+.designnav a,.goto a{font-size:14px}
+.designnav a:hover,.pins a:hover,.backlog a:hover,.goto a:hover{text-decoration:underline}
+.track,.policy>div,.backlog>div{display:grid;grid-template-columns:190px 1fr;gap:14px;padding:17px 21px;align-items:start}
+.track+.track,.policy>div+div,.backlog>div+div{border-top:1px solid #e3e9f0}
+.track small{font:600 13px var(--mono);color:var(--brand)}
+.track h3{margin-top:4px}
+.track .pins a{background:var(--soft);border-radius:6px;font-size:14px;padding:4px 10px}
+.track p,.cases p{margin-top:8px;color:var(--muted);font-size:14px}
+.cases>div{padding:18px 20px;border-top:3px solid #288b82}
+.cases>div+div{border-top-color:#658bd5}
+.backlog>div{padding-block:10px;align-items:center;font-size:14px}
+.policy>div{grid-template-columns:106px 1fr;font-size:14px;padding-block:13px}
+.policy p,.review{color:#415770}
+.policy b,.review b,.pathtext b{color:var(--ink)}
+.blueprint{margin:15px 0 19px;overflow-wrap:anywhere}
+.pathtext,.review,.goto{padding:15px 19px;font-size:14px}
+.pathtext b{margin-right:15px}
+.pathgrid{display:grid;grid-template-columns:repeat(var(--stages),minmax(0,1fr));border-block:1px solid var(--line);background:#f9fbfd}
+.pathgrid>div{padding:15px;border-right:1px solid var(--line)}
+.pathgrid h3{font-size:14px;margin-bottom:10px}
+.pathgrid small{display:block;font:600 13px var(--mono);color:#0c756f;margin-bottom:5px}
+.pathgrid .pins{align-items:flex-start;gap:6px}
+.pins .tag{font-size:13px;white-space:normal}
+.review{gap:24px}.review b{display:block;margin-bottom:4px}
+.goto{border-top:1px solid var(--line);justify-content:space-between;font-size:13px;color:var(--muted);padding-block:10px}
+@media(max-width:1190px){.pathgrid{grid-template-columns:1fr 1fr}.pathgrid>div{border-bottom:1px solid var(--line)}.track,.backlog>div{grid-template-columns:155px 1fr}}
+@media(max-width:680px){.track,.policy>div,.backlog>div{grid-template-columns:1fr;gap:8px;padding:13px}.pathgrid{grid-template-columns:1fr}.pathgrid>div{padding:11px 13px}.pathgrid small{display:inline;margin-right:8px}.pathtext,.review,.goto,.cases>div{padding:13px}.review{gap:13px}.designnav{gap:8px 15px}.track h3{display:inline;margin-left:10px}}
+@media print{.designnav{display:none}.blueprint,.backlog>div,.policy>div,.cases>div,.track{break-inside:avoid}.track p,.cases p,.pathtext,.review,.goto,.policy>div,.pins .tag{font-size:11px}.pathgrid{grid-template-columns:repeat(var(--stages),1fr)}}
+</style>
+</head>
+<body>
+<aside id="side">
+<div class="logo">
+<svg viewBox="0 0 48 48" width="41" height="41" aria-hidden="true"><circle fill="#72dbc2" cx="24" cy="24" r="18"/><circle cx="31" cy="16" r="14" fill="#122237"/><path d="M7 25C-7 48 41 24 43 14Q44 9 36 11" fill="none" stroke="#f3fbff" stroke-width="2.4" stroke-linecap="round"/><circle cx="29" cy="13" r="3" fill="#72dbc2"/></svg>
+<div><strong>Mooncake</strong><small>全流程日志设计</small></div></div>
+<nav id="nav" aria-label="业务流程"></nav>
+<div class="version"><b>⑂ reliable_dev</b> · d7267916f</div>
+</aside>
+<button id="shade" aria-label="关闭导航"></button>
+<main>
+<header class="bar">
+<div class="brand"><button class="barbtn" id="menu" aria-label="打开目录"></button><div class="crumb" id="crumb"></div></div>
+<div class="actions"><button id="find" class="row" aria-label="搜索日志"><span>搜索事件、错误码或现象</span><kbd>/</kbd></button><button id="print" class="barbtn" aria-label="打印整本手册"><span class="printlabel">打印全册</span></button><a id="topLink" href="#home" title="回到顶部" aria-label="回到顶部">↑</a></div><div id="progress" aria-hidden="true"></div>
+</header>
+<div id="view"></div>
+</main>
+<dialog id="finder" aria-label="搜索手册"><div class="searchbox"><input id="query" type="search" autocomplete="off" aria-label="搜索关键字" placeholder="例如 Ready、WAIT_MARKER、补池、写入失败"><button class="barbtn" id="close" aria-label="关闭搜索">Esc</button></div><div id="results"></div></dialog>
+<div role="status" id="msg"></div>
+<script>
+const files={"cv":"mooncake-store/src/cvm/cvm_controller.cpp","sv":"mooncake-store/src/ha/leadership/master_service_supervisor.cpp","rep":"mooncake-store/src/ha/oplog/partition_oplog_replica.cpp","wr":"mooncake-store/src/ha/oplog/ordered_oplog_writer.cpp","ms":"mooncake-store/src/master_service.cpp","mc":"mooncake-store/src/master_client.cpp","rpc":"mooncake-store/src/rpc_service.cpp","cl":"mooncake-store/src/client_service.cpp","wd":"mooncake-store/tools/mooncake_monitor.py","l":"mooncake-common/include/mooncake_logging.h","lc":"mooncake-common/src/mooncake_logging.cpp","ub":"mooncake-transfer-engine/tent/src/transport/ub/ub_transport.cpp","p":"mooncake-transfer-engine/tent/src/transport/ub/probe_link_manager.cpp","peer":"mooncake-transfer-engine/tent/src/transport/ub/probe_peer_coordinator.cpp","reg":"mooncake-transfer-engine/tent/src/transport/ub/probe_peer_registry.cpp","w":"mooncake-transfer-engine/tent/src/transport/ub/workers.cpp","pool":"mooncake-transfer-engine/tent/src/transport/ub/send_jetty_pool.cpp","d":"mooncake-transfer-engine/tent/src/transport/ub/jetty_drain_controller.cpp","bud":"mooncake-transfer-engine/tent/src/transport/ub/native_budget.cpp","pr":"mooncake-transfer-engine/tent/src/transport/ub/probe_provider_standalone.cpp"};
+const flows=[
+  {
+    "id": "cvm",
+    "name": "CVM 注册与自隔离",
+    "area": "SubMaster HA",
+    "lead": "节点启动后无法服务，先查注册是否成功，再看续租和视图确认。",
+    "keys": "master · registration_rev",
+    "pts": [
+      {
+        "src": "cv",
+        "lo": 367,
+        "hi": 372,
+        "level": "ERROR",
+        "title": "申请租约",
+        "pos": "Start 申请成员租约失败，函数将返回错误。",
+        "rate": "启动失败时",
+        "log": "CvmController::Start GrantLease failed: err=ETCD_OPERATION_ERROR, cluster_namespace=prod, master_id=sm02, registration_lease_ttl_sec=10 (etcd client may not be connected yet)",
+        "value": "先排查 etcd 连接和租约服务。失败发生在写成员记录之前，不必先查分区恢复。",
+        "note": "提示语只列出一种可能。要用同时间段的 etcd 状态确认。",
+        "code": "LOG(ERROR) << \"CvmController::Start GrantLease failed: err=\" << err\n           << \", cluster_namespace=\" << config_.cluster_namespace\n           << \", master_id=\" << config_.master_id\n           << \", registration_lease_ttl_sec=\"\n           << config_.registration_lease_ttl_sec\n           << \" (etcd client may not be connected yet)\";"
+      },
+      {
+        "src": "cv",
+        "lo": 406,
+        "hi": 407,
+        "level": "INFO",
+        "title": "注册成功",
+        "pos": "RegisterMaster 返回 OK 后。",
+        "rate": "成功注册时",
+        "log": "CvmController::Start RegisterMaster ok: master_id=sm02",
+        "value": "确认本次启动完成了成员注册。若随后停止接单，转查运行中的续租与自隔离。",
+        "note": "这行没有注册修订号，无法证明当前注册仍属于同一实例。",
+        "code": "LOG(INFO) << \"CvmController::Start RegisterMaster ok: master_id=\"\n          << reg.master_id;"
+      },
+      {
+        "src": "cv",
+        "lo": 2034,
+        "hi": 2037,
+        "level": "WARNING",
+        "title": "依赖变化",
+        "pos": "HealthLoop 发现 etcd_unavailable_ 前后值不同。",
+        "rate": "仅状态变化",
+        "log": "event=cvm_etcd_health namespace=prod master=sm02 etcd_reachable=0",
+        "value": "多节点同时出现 0 时先查共同依赖。单节点异常时查本机网络、CPU 和最近一次成功续租。",
+        "note": "恢复为 1 同样打印 WARNING。还要等待成员信息重新确认。",
+        "code": "LOG(WARNING) << \"event=cvm_etcd_health namespace=\"\n             << config_.cluster_namespace\n             << \" master=\" << config_.master_id\n             << \" etcd_reachable=\" << !etcd_down;"
+      },
+      {
+        "src": "cv",
+        "lo": 2014,
+        "hi": 2017,
+        "level": "WARNING",
+        "title": "隔离原因",
+        "pos": "在维护路径保存 IsSelfFenced 的前后结果，在锁外记录进入隔离。",
+        "rate": "首次进入及恢复",
+        "log": "event=cvm_self_fence_enter master=sm02 reason=registration_pending keepalive_age_ms=85 reconciled=0",
+        "value": "etcd 已恢复且刚刚续租，但节点仍未确认注册视图。可将故障范围缩小到重新注册和视图核对。",
+        "note": "不在每次 CanServe 查询中打印。恢复使用单独的退出事件和持续时间。",
+        "suggest": "LOG(WARNING) << \"event=cvm_self_fence_enter master=\" << master_id\n             << \" reason=\" << reason\n             << \" keepalive_age_ms=\" << age_ms\n             << \" reconciled=\" << reconciled;",
+        "code": "bool CvmController::IsSelfFenced() const {\n    return running_.load() &&\n           (!HasValidRegistration() || !registration_reconciled_.load());\n}"
+      }
+    ]
+  },
+  {
+    "id": "handoff",
+    "name": "分区接管与 Ready",
+    "area": "SubMaster HA",
+    "lead": "沿同一个分区追踪归属变化、目标安装、Ready 上报和 Leader 确认。",
+    "keys": "partition_id · epoch",
+    "pts": [
+      {
+        "src": "cv",
+        "lo": 1571,
+        "hi": 1585,
+        "level": "INFO",
+        "title": "切换归属",
+        "pos": "Leader 完成接管归属写入后。",
+        "rate": "切换成功时",
+        "log": "event=partition_takeover partition_id=37 path=warm_standby namespace=prod from=sm01 to=sm02 old_epoch=6 epoch=7 assignment_rev=181 leader_term=9 replay_worker_stalled=0 standby_count=1 max_lag_batches=2 owner_absent_ms=3051",
+        "value": "查明接管者、所选恢复方式及原主缺席时长。接下来到 sm02 查第 7 代的安装和 Ready。",
+        "note": "assignment_rev 取自旧分配 a。后续 Ready 可能引用更新后的修订号。切换归属尚不能证明可服务。",
+        "code": "LOG(INFO)\n    << \"event=partition_takeover partition_id=\"\n    << a.partition_id << \" path=\" << TakeoverPathName(path)\n    << \" namespace=\" << ns << \" from=\" << a.primary_id\n    << \" to=\" << next << \" old_epoch=\" << a.epoch\n    << \" epoch=\" << result.epoch\n    << \" assignment_rev=\" << a.mod_revision\n    << \" leader_term=\" << fence.term\n    << \" replay_worker_stalled=\" << has_stalled_worker\n    << \" standby_count=\" << backups.size()\n    << \" max_lag_batches=\" << config_.standby_max_lag_batches\n    << \" owner_absent_ms=\"\n    << std::chrono::duration_cast<std::chrono::milliseconds>(\n           elapsed)\n           .count();"
+      },
+      {
+        "src": "sv",
+        "lo": 907,
+        "hi": 915,
+        "level": "WARNING",
+        "title": "安装失败",
+        "pos": "InstallAdoption 物化恢复对象失败，在返回前记录。",
+        "rate": "每 100 次命中",
+        "log": "event=partition_install_failed namespace=prod partition_id=37 master=sm02 epoch=7 assignment_rev=189 batch=123 error=INTERNAL_ERROR",
+        "value": "目标节点已经走到安装数据这一步。先核对恢复批次、错误码和本地资源。",
+        "note": "限频按调用点共享。没有这行不能推断安装一定成功。",
+        "code": "LOG_EVERY_N(WARNING, 100)\n    << \"event=partition_install_failed namespace=\"\n    << config_.cluster_id\n    << \" partition_id=\" << assignment.partition_id\n    << \" master=\" << config_.local_hostname\n    << \" epoch=\" << assignment.epoch\n    << \" assignment_rev=\" << assignment.mod_revision\n    << \" batch=\" << state.replica->cursor().batch_id\n    << \" error=\" << error;"
+      },
+      {
+        "src": "cv",
+        "lo": 1066,
+        "hi": 1071,
+        "level": "INFO",
+        "title": "上报 Ready",
+        "pos": "ReportPartitionReady 将附带租约的 Ready 写入 etcd 成功。",
+        "rate": "成功写入时",
+        "log": "event=partition_ready_report partition_id=37 status=ready namespace=prod master=sm02 epoch=7 assignment_rev=189 registration_rev=100",
+        "value": "把 assignment_rev、registration_rev 与 Leader 当前视图对齐。若 status 为 history_lost，走历史缺口排查。",
+        "note": "写入成功只证明该时刻存在。旧租约失效时 Ready 可能随之删除。",
+        "code": "LOG(INFO) << \"event=partition_ready_report partition_id=\" << partition_id\n          << \" status=\" << (history_lost ? \"history_lost\" : \"ready\")\n          << \" namespace=\" << config_.cluster_namespace\n          << \" master=\" << config_.master_id << \" epoch=\" << epoch\n          << \" assignment_rev=\" << assign.mod_revision\n          << \" registration_rev=\" << registration;"
+      },
+      {
+        "src": "cv",
+        "lo": 1424,
+        "hi": 1437,
+        "level": "WARNING",
+        "title": "接管超时",
+        "pos": "相同目标持续处于交接阶段并超过告警门槛，Leader 记录所见就绪状态。",
+        "rate": "每次交接首次超时",
+        "log": "event=partition_handoff_overdue namespace=prod partition_id=37 owner=sm02 epoch=7 assignment_rev=189 leader_term=9 readiness=pending elapsed_ms=30120",
+        "value": "与上一条对比。如果目标已报 ready 而 Leader 仍见 pending，先查注册换代、Ready 键及 Leader 观察进度。",
+        "note": "pending 是结果。仅凭这行不能判定是回放慢还是上报失效。",
+        "code": "LOG(WARNING)\n    << \"event=partition_handoff_overdue namespace=\" << ns\n    << \" partition_id=\" << a.partition_id\n    << \" owner=\" << a.primary_id << \" epoch=\" << a.epoch\n    << \" assignment_rev=\" << a.mod_revision\n    << \" leader_term=\" << fence.term << \" readiness=\"\n    << (report == PartitionReadiness::kReady ? \"received\"\n        : report == PartitionReadiness::kHistoryLost\n            ? \"history_lost\"\n            : \"pending\")\n    << \" elapsed_ms=\"\n    << std::chrono::duration_cast<std::chrono::milliseconds>(\n           now - handoff->second.since)\n           .count();"
+      },
+      {
+        "src": "cv",
+        "lo": 1644,
+        "hi": 1649,
+        "level": "INFO",
+        "title": "确认稳定",
+        "pos": "故障接管分支中，Leader 将分区写成 Stable 的 CAS 成功后。",
+        "rate": "每次闭环一次",
+        "log": "event=partition_handoff_completed partition_id=37 owner=sm02 epoch=7 leader_term=9 duration_ms=32410",
+        "value": "给出接管结束的明确证据，按 Leader 记录的起点计算耗时。",
+        "note": "计划迁移另有 partition_migration。不要把其他分支的 stable 日志当作本次故障接管的结束。",
+        "suggest": "if (error == ErrorCode::OK) {\n    LOG(INFO) << \"event=partition_handoff_completed partition_id=\" << a.partition_id\n              << \" owner=\" << a.primary_id << \" epoch=\" << result.epoch\n              << \" leader_term=\" << fence.term << \" duration_ms=\" << elapsed_ms;\n}",
+        "code": "const auto error = EtcdViewStore::CASSwitchPartitionOwner(\n    ns, a, a.primary_id, PartitionState::kStable,\n    {}, result, nullptr, fence, {}, true, nullptr, nullptr,\n    {readiness_compare(a), RegistrationCompare(\n        ns, a.primary_id, live.at(a.primary_id))});\nchanged = changed || error == ErrorCode::OK;"
+      }
+    ]
+  },
+  {
+    "id": "move",
+    "area": "SubMaster HA",
+    "name": "计划迁移与切换",
+    "lead": "区分迁移已受理、主节点已切换、分区已稳定三个时刻。该分支有明确的迁移目标。",
+    "keys": "partition_id · target · leader_term",
+    "pts": [
+      {
+        "src": "cv",
+        "lo": 2630,
+        "hi": 2636,
+        "level": "INFO",
+        "title": "写入意图",
+        "pos": "CreateReshardIntent 成功，返回 migration queued 之前。",
+        "rate": "意图写入成功",
+        "log": "event=partition_migration_intent partition_id=37 from=sm01 to=sm02 namespace=prod epoch=6 assignment_rev=181 leader_term=9",
+        "value": "找到最初主节点、预期目标和迁移前的分区版本。若仅出现这一条，先查意图是否已被消费。",
+        "note": "意图表示请求已排队，数据与归属都可能还未变化。",
+        "code": "LOG(INFO) << \"event=partition_migration_intent partition_id=\"\n          << assign.partition_id << \" from=\" << assign.primary_id\n          << \" to=\" << target_id\n          << \" namespace=\" << config_.cluster_namespace\n          << \" epoch=\" << assign.epoch\n          << \" assignment_rev=\" << assign.mod_revision\n          << \" leader_term=\" << fence.term;"
+      },
+      {
+        "src": "cv",
+        "lo": 1605,
+        "hi": 1608,
+        "level": "WARNING",
+        "title": "等待追平",
+        "pos": "目标具备 Ready 且开启 OpLog 时，切换前要核对目标与已提交水位。建议只在等待超时时输出原因。",
+        "rate": "慢阶段首次",
+        "log": "event=partition_migration_wait partition_id=37 target=sm02 reason=REPLAY_BEHIND applied_batch=120 durable_batch=124",
+        "value": "区分目标未就绪与已就绪但尚差四批。检查同一代际下的回放进度。",
+        "note": "只复用已读取的结果。没有观测到两端批次时写 unknown，不能用零代替。",
+        "suggest": "LOG(WARNING) << \"event=partition_migration_wait partition_id=\" << pid\n             << \" target=\" << target << \" reason=\" << reason\n             << \" applied_batch=\" << applied << \" durable_batch=\" << durable;",
+        "code": "const bool installed = a.primary_id == a.migrating_to_id;\nif (ready(a, a.migrating_to_id) == PartitionReadiness::kReady &&\n    (installed || !config_.enable_partition_oplog ||\n     StandbyNearDurable(ns, a, a.migrating_to_id, 0))) {"
+      },
+      {
+        "src": "cv",
+        "lo": 1629,
+        "hi": 1636,
+        "level": "INFO",
+        "title": "切换主节点",
+        "pos": "目标就绪，原主与目标不同，归属 CAS 成功。",
+        "rate": "状态变化",
+        "log": "event=partition_migration partition_id=37 phase=cutover namespace=prod target=sm02 epoch=7 leader_term=9",
+        "value": "主节点已切换到 sm02，迁移状态仍保留。若之后无进展，到新主查安装与 Ready。",
+        "note": "目标已成为主节点不代表可以结束迁移。要看到最终状态或核对权威分配记录。",
+        "code": "LOG(INFO)\n    << \"event=partition_migration \"\n    << \"partition_id=\" << a.partition_id\n    << \" phase=\" << (installed ? \"stable\" : \"cutover\")\n    << \" namespace=\" << ns\n    << \" target=\" << a.migrating_to_id\n    << \" epoch=\" << result.epoch\n    << \" leader_term=\" << fence.term;"
+      },
+      {
+        "src": "cv",
+        "lo": 1629,
+        "hi": 1636,
+        "level": "INFO",
+        "title": "确认稳定",
+        "pos": "目标已是主节点，Ready 校验和切换到 Stable 的 CAS 成功。",
+        "rate": "状态变化",
+        "log": "event=partition_migration partition_id=37 phase=stable namespace=prod target=sm02 epoch=7 leader_term=9",
+        "value": "同一目标的两次 phase 变化可界定切主之后的等待。再看客户端重试是否消退。",
+        "note": "该事件对应指定迁移目标的分支。故障接管分支的稳定确认逻辑另见“分区接管与 Ready”。",
+        "code": "LOG(INFO)\n    << \"event=partition_migration \"\n    << \"partition_id=\" << a.partition_id\n    << \" phase=\" << (installed ? \"stable\" : \"cutover\")\n    << \" namespace=\" << ns\n    << \" target=\" << a.migrating_to_id\n    << \" epoch=\" << result.epoch\n    << \" leader_term=\" << fence.term;"
+      }
+    ]
+  },
+  {
+    "id": "put",
+    "name": "路由与对象写入",
+    "area": "SubMaster HA",
+    "lead": "把客户端重试、PutStart 分配和 PutEnd 完成分开看，避免把响应成功等同于备份已追平。",
+    "keys": "trace_id · partition_id",
+    "pts": [
+      {
+        "src": "mc",
+        "lo": 906,
+        "hi": 908,
+        "level": "WARNING",
+        "title": "刷新路由",
+        "pos": "路由 RPC 遇到旧归属错误，计数器到达摘要输出窗口。",
+        "rate": "约 60 秒聚合",
+        "log": "routed RPC hit stale routing (SLOT_NOT_OWNED/STALE_ROUTE), retried after refresh: 126 retries since last notice",
+        "value": "一段时间内集中出现路由失效，可与分区迁移和客户端缓存更新时间交叉验证。",
+        "note": "此行在刷新重试流程之前输出，措辞不能用来证明后续 RPC 成功。",
+        "code": "LOG(WARNING) << \"routed RPC hit stale routing (SLOT_NOT_OWNED/\"\n             << \"STALE_ROUTE), retried after refresh: \"\n             << suppressed << \" retries since last notice\";"
+      },
+      {
+        "src": "rpc",
+        "lo": 656,
+        "hi": 661,
+        "level": "INFO",
+        "title": "分配空间",
+        "pos": "WrappedMasterService::PutStart 返回后，进入 sample 分支。",
+        "rate": "请求采样",
+        "log": "trace_id[7102] PutStart host=client-3 key=demo-42 tenant=t1 size=4096 latency_us=120 status=ok",
+        "value": "先判断分配阶段是否成功及耗时。若此处快而整次 Put 慢，再检查数据传输与 PutEnd。",
+        "note": "示例使用虚构 Key。已有明文标识不要直接外发，生产建议记录脱敏摘要。",
+        "code": "MC_LOG(INFO) << \"PutStart host=\"\n             << ResolveClientHost(master_service_, client_id)\n             << \" key=\" << key << \" tenant=\" << tenant_id\n             << \" size=\" << slice_length << \" latency_us=\" << latency_us\n             << \" status=\"\n             << (result.has_value() ? \"ok\" : toString(result.error()));"
+      },
+      {
+        "src": "rpc",
+        "lo": 701,
+        "hi": 704,
+        "level": "WARNING",
+        "title": "完成失败",
+        "pos": "PutEnd 的 execute_rpc 返回错误，进入失败分支。",
+        "rate": "每次失败",
+        "log": "PutEnd failed: key=demo-42, tenant=t1, replica_type=MEMORY, error=STALE_ROUTE",
+        "value": "客户端完成通知到达了服务端，但当前视图拒绝了操作。优先关联接管和路由刷新。",
+        "note": "独立于成功路径采样。持续失败时应按分区和错误码合并，避免逐对象刷屏。",
+        "code": "LOG(WARNING) << \"PutEnd failed: key=\" << object_meta.key\n             << \", tenant=\" << tenant_id\n             << \", replica_type=\" << replica_type\n             << \", error=\" << toString(result.error());"
+      },
+      {
+        "src": "rpc",
+        "lo": 711,
+        "hi": 716,
+        "level": "INFO",
+        "title": "完成响应",
+        "pos": "PutEnd 返回后打印采样结果，成功和失败都有可能。",
+        "rate": "请求采样",
+        "log": "trace_id[7102] PutEnd host=client-3 key=demo-42 tenant=t1 replica_type=MEMORY latency_us=180 status=ok",
+        "value": "当前普通 HA 对象路径需先成功提交到本地 Writer 队列，之后才能推进本地可见状态。该行证明 RPC 结果。",
+        "note": "切主后缺对象时继续找持久化及回放水位。该响应没有给出任何持久化批次号。",
+        "code": "MC_LOG(INFO) << \"PutEnd host=\"\n             << ResolveClientHost(master_service_, client_id)\n             << \" key=\" << object_meta.key << \" tenant=\" << tenant_id\n             << \" replica_type=\" << replica_type\n             << \" latency_us=\" << latency_us << \" status=\"\n             << (result.has_value() ? \"ok\" : toString(result.error()));"
+      },
+      {
+        "src": "ms",
+        "lo": 12234,
+        "hi": 12236,
+        "level": "ERROR",
+        "title": "移动失败",
+        "pos": "MoveEnd 已把源副本标记为移除，但提交失败。仅在失败后发现状态不一致时采集。",
+        "rate": "异常首次与摘要",
+        "log": "event=move_finalize_inconsistent partition_id=37 source=REMOVED target=PROCESSING error=TASK_PENDING_LIMIT_EXCEEDED",
+        "value": "与普通队列满分开告警，可定位到移动失败后的副本状态与回滚检查。",
+        "note": "从对象锁保护的状态复制快照，锁外打印。日志不会修复状态。",
+        "suggest": "LOG(ERROR) << \"event=move_finalize_inconsistent partition_id=\" << partition_id\n           << \" source=\" << source_state << \" target=\" << target_state\n           << \" error=\" << error;",
+        "code": "if (!persist_result) {\n    return tl::make_unexpected(persist_result.error());\n}"
+      }
+    ]
+  },
+  {
+    "id": "oplog",
+    "name": "OpLog 异步提交",
+    "area": "SubMaster HA",
+    "lead": "写入被拒或切换后数据缺失时，逐步检查排队、事务、权威水位和结算。",
+    "keys": "producer · local_batch",
+    "pts": [
+      {
+        "src": "wr",
+        "lo": 334,
+        "hi": 338,
+        "level": "WARNING",
+        "title": "预留被拒",
+        "pos": "ReserveBatch 拒绝预留时采集需求量、剩余槽位和上限。",
+        "rate": "首次与窗口汇总",
+        "log": "event=oplog_admission_rejected reason=WAITING_SLOTS_FULL waiting_slots=24 limit=24 requested=1",
+        "value": "判断到底是单次请求过大，还是已有预留占满了等待槽位。后者应查最老在途批次。",
+        "note": "示例是等待槽位满。单次 requested 超过 limit 应另记 ENTRY_GROUP_TOO_LARGE。不要持 Writer 锁格式化。",
+        "suggest": "LOG(WARNING) << \"event=oplog_admission_rejected reason=\" << reason\n             << \" waiting_slots=\" << waiting << \" limit=\" << limit\n             << \" requested=\" << entry_count;",
+        "code": "if (entry_count > impl_->config.max_entries_per_batch ||\n    impl_->open_waiting_slots >\n        impl_->config.max_entries_per_batch - entry_count) {\n    return tl::make_unexpected(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);\n}"
+      },
+      {
+        "src": "ms",
+        "lo": 17694,
+        "hi": 17703,
+        "level": "WARNING",
+        "title": "批次失败",
+        "pos": "混合批次提交尚未确认成功且有分区流时。",
+        "rate": "每 100 次命中",
+        "log": "event=partition_oplog_commit_failed namespace=prod producer=sm02 registration_rev=182 local_batch=52 stream_count=3 first_partition_id=37 first_epoch=7 first_batch=124 error=ETCD_TRANSACTION_FAIL",
+        "value": "先按生产者和本地批次找到重试范围。若多个分区一起变慢，检查共同事务和归属变化。",
+        "note": "first_partition_id 只是所列首个分区。无法证明它导致比较失败。",
+        "code": "LOG_EVERY_N(WARNING, 100)\n    << \"event=partition_oplog_commit_failed namespace=\" << cluster_id_\n    << \" producer=\" << master_id_\n    << \" registration_rev=\" << cvm_controller_->RegistrationRevision()\n    << \" local_batch=\" << batch.batch_id\n    << \" stream_count=\" << streams.size()\n    << \" first_partition_id=\" << partition_id\n    << \" first_epoch=\" << stream.epoch\n    << \" first_batch=\" << pending.next_prefix.batch_id\n    << \" error=\" << err;"
+      },
+      {
+        "src": "ms",
+        "lo": 17511,
+        "hi": 17516,
+        "level": "WARNING",
+        "title": "丢弃旧项",
+        "pos": "权威归属校验拒绝旧缓存条目，准备重建重试批次。",
+        "rate": "每 100 次命中",
+        "log": "event=partition_oplog_buffer_discarded namespace=prod producer=sm02 partition_id=37 epoch=7 local_batch=52",
+        "value": "该分区的旧项被识别为路由失效。可与归属变更和失败批次对照。",
+        "note": "局部条目被拒不表示混合批次里的所有分区都写失败。",
+        "code": "LOG_EVERY_N(WARNING, 100)\n    << \"event=partition_oplog_buffer_discarded namespace=\"\n    << cluster_id_ << \" producer=\" << master_id_\n    << \" partition_id=\" << partition_id\n    << \" epoch=\" << entry.cvm_owner_epoch\n    << \" local_batch=\" << batch.batch_id;"
+      },
+      {
+        "src": "ms",
+        "lo": 17608,
+        "hi": 17612,
+        "level": "ERROR",
+        "title": "水位隔离",
+        "pos": "检测到不合法的 durable prefix，进入分区级隔离。",
+        "rate": "异常分支",
+        "log": "event=partition_oplog_quarantined namespace=prod partition_id=37 epoch=7 reason=invalid_durable_prefix",
+        "value": "优先核对该代权威批次、序号与历史记录。持续写入失败可能来自保护性隔离。",
+        "note": "先保留历史证据。不能把它当成普通超时直接清水位。",
+        "code": "LOG(ERROR) << \"event=partition_oplog_quarantined\"\n           << \" namespace=\" << cluster_id_\n           << \" partition_id=\" << partition_id\n           << \" epoch=\" << stream.epoch\n           << \" reason=invalid_durable_prefix\";"
+      },
+      {
+        "src": "wr",
+        "lo": 590,
+        "hi": 591,
+        "level": "WARNING",
+        "title": "等待持久化",
+        "pos": "显式调用 WaitDurable 的线程经过一个告警周期仍未满足等待条件。",
+        "rate": "调用者指定周期",
+        "log": "trace_id[none] Still waiting for durable OpLog, sequence_id=8102, writer_error=ETCD_OPERATION_ERROR",
+        "value": "某个等待者尚未等到本地目标序号。结合事务耗时、重试延迟和回调队列区分提交慢或其他阻塞。",
+        "note": "普通异步 PutEnd 不必经过这个等待点。该序号不能直接与分区批次号比较。",
+        "code": "MC_LOG(WARNING) << \"Still waiting for durable OpLog, sequence_id=\"\n                << sequence_id << \", writer_error=\" << impl_->last_error;"
+      },
+      {
+        "src": "ms",
+        "lo": 17682,
+        "hi": 17686,
+        "level": "INFO",
+        "title": "确认提交",
+        "pos": "对已采样的流，在事务成功或回读核对确认之后记录对应关系。",
+        "rate": "定向采样",
+        "log": "event=oplog_stream_committed producer=sm02 local_batch=53 partition_id=37 epoch=7 batch=124 last_seq=820 proof=txn_ok",
+        "value": "把本地排队与远端分区日志接起来。若备份只回放到 123，下一步查回放环节。",
+        "note": "只能在已有提交证据处记录。结果不确定时保留 unknown，不为打印新增一次 etcd 访问。",
+        "suggest": "MC_LOG(INFO) << \"event=oplog_stream_committed producer=\" << producer\n             << \" local_batch=\" << local_batch << \" partition_id=\" << pid\n             << \" epoch=\" << epoch << \" batch=\" << batch_id\n             << \" last_seq=\" << last_seq << \" proof=\" << proof;",
+        "code": "if (err == ErrorCode::OK) {\n    for (const auto& [partition_id, stream] : streams) {\n        auto& pending = partition_oplog_pending_.at(partition_id);\n        pending.prefix = pending.next_prefix;\n        pending.previous_value = std::move(pending.next_prefix_value);"
+      }
+    ]
+  },
+  {
+    "id": "replay",
+    "name": "备份回放与快照",
+    "area": "SubMaster HA",
+    "lead": "先定位从哪份历史开始，再看进度、快照发布和旧日志裁剪。",
+    "keys": "partition_id · batch · seq",
+    "pts": [
+      {
+        "src": "rep",
+        "lo": 175,
+        "hi": 179,
+        "level": "V1",
+        "title": "恢复基线",
+        "pos": "副本选择恢复来源并调用 SetCursor 后。",
+        "rate": "VLOG 1",
+        "log": "event=partition_replay_baseline namespace=prod partition_id=37 master=sm03 source=checkpoint batch=119 seq=760 floor=110 durable_batch=124 error=OK",
+        "value": "同一历史下，检查点距持久化头还差 5 批。先看后续批次能否连续读取。",
+        "note": "必须先检查 error。批次差不能换算成固定的对象数或秒数。",
+        "code": "VLOG(1) << \"event=partition_replay_baseline namespace=\" << cluster_\n        << \" partition_id=\" << partition_id_ << \" master=\" << master_id\n        << \" source=\" << source << \" batch=\" << cursor.batch_id\n        << \" seq=\" << cursor.last_seq << \" floor=\" << floor\n        << \" durable_batch=\" << durable.batch_id << \" error=\" << error;"
+      },
+      {
+        "src": "sv",
+        "lo": 785,
+        "hi": 789,
+        "level": "WARNING",
+        "title": "回放停滞",
+        "pos": "备份上报停滞成功且本次报告代际发生变化。",
+        "rate": "按停滞代际去重",
+        "log": "event=partition_standby_replay_stalled partition_id=37 epoch=7 standby=sm03 applied_batch=120",
+        "value": "将最后应用批次与提交头比较。多个分区同期停止时检查共享回放线程及快照任务耗时。",
+        "note": "一条停滞告警没有给出停在哪个子阶段。还需确认有新批次需要追赶。",
+        "code": "LOG(WARNING) << \"event=partition_standby_replay_stalled\"\n             << \" partition_id=\" << assignment.partition_id\n             << \" epoch=\" << report_epoch\n             << \" standby=\" << config_.local_hostname\n             << \" applied_batch=\" << state.progress;"
+      },
+      {
+        "src": "sv",
+        "lo": 815,
+        "hi": 818,
+        "level": "WARNING",
+        "title": "请求快照",
+        "pos": "发现历史缺口并发出快照恢复请求。",
+        "rate": "缺口路径",
+        "log": "event=partition_snapshot_requested reason=oplog_gap partition_id=37 epoch=7 master=sm03",
+        "value": "从纯回放排查切换到快照来源、复制任务和保留窗口。",
+        "note": "这里只看到请求，尚未确认快照可用。",
+        "code": "LOG(WARNING) << \"event=partition_snapshot_requested reason=oplog_gap\"\n             << \" partition_id=\" << assignment.partition_id\n             << \" epoch=\" << assignment.epoch\n             << \" master=\" << config_.local_hostname;"
+      },
+      {
+        "src": "cv",
+        "lo": 2902,
+        "hi": 2907,
+        "level": "V1",
+        "title": "调度快照",
+        "pos": "Leader 成功写入快照任务后，报告执行者和触发条件。",
+        "rate": "VLOG 1",
+        "log": "event=partition_snapshot_scheduled namespace=prod partition_id=37 executor=sm02 oplog_gap=1 byte_threshold=0 etcd_space_pressure=0",
+        "value": "本例因日志缺口发起，可区分按日志量触发或 etcd 空间压力触发。去指定执行节点继续查发布。",
+        "note": "任务受理不代表已生成快照。没有打开详细日志时，不能从缺少该行推断未调度。",
+        "code": "VLOG(1) << \"event=partition_snapshot_scheduled namespace=\" << ns\n        << \" partition_id=\" << job.partition_id\n        << \" executor=\" << job.executor_id\n        << \" oplog_gap=\" << gap_needs_snapshot\n        << \" byte_threshold=\" << byte_threshold\n        << \" etcd_space_pressure=\" << space_pressure;"
+      },
+      {
+        "src": "rep",
+        "lo": 528,
+        "hi": 530,
+        "level": "INFO",
+        "title": "发布被拒",
+        "pos": "快照发布事务返回 ETCD_TRANSACTION_FAIL，即将清理候选。",
+        "rate": "事务比较失败",
+        "log": "event=partition_snapshot_publish_fenced partition_id=37 executor_rev=182 leader_term=9",
+        "value": "优先核对执行者注册版本与 Leader 任期，排除旧任务继续发布。",
+        "note": "事务比较失败并不能确定是哪个条件变化，也不能直接归因文件损坏。",
+        "code": "LOG(INFO) << \"event=partition_snapshot_publish_fenced partition_id=\"\n          << partition_id_ << \" executor_rev=\" << executor_revision\n          << \" leader_term=\" << job.leader_term;"
+      },
+      {
+        "src": "rep",
+        "lo": 536,
+        "hi": 541,
+        "level": "INFO",
+        "title": "发布成功",
+        "pos": "快照描述符提交成功后，执行保留和裁剪之前。",
+        "rate": "成功发布时",
+        "log": "event=partition_snapshot_published partition_id=37 executor=sm02 namespace=prod epoch=7 assignment_rev=189 leader_term=9 snapshot_id=s37a batch=124 seq=820",
+        "value": "找到可用于恢复的发布点，并检查目标副本是否实际从该基线继续。",
+        "note": "发布不代表所有节点已下载，也不代表旧日志清理完毕。",
+        "code": "LOG(INFO) << \"event=partition_snapshot_published partition_id=\"\n          << partition_id_ << \" executor=\" << master_id\n          << \" namespace=\" << cluster_ << \" epoch=\" << assignment.epoch\n          << \" assignment_rev=\" << assignment.mod_revision\n          << \" leader_term=\" << job.leader_term << \" snapshot_id=\" << id\n          << \" batch=\" << cursor_.batch_id << \" seq=\" << cursor_.last_seq;"
+      },
+      {
+        "src": "cv",
+        "lo": 3000,
+        "hi": 3004,
+        "level": "WARNING",
+        "title": "裁剪延迟",
+        "pos": "删除旧批次的比较事务失败，记录本次计划范围。",
+        "rate": "每 100 次命中",
+        "log": "event=partition_prune_deferred namespace=prod partition_id=37 floor=110 first_batch=81 count=10 leader_term=9 error=ETCD_TRANSACTION_FAIL",
+        "value": "快照正常发布但 etcd 占用仍上升时，按 floor 与删除批次检查裁剪积压。",
+        "note": "count 是计划删除量，不能作为实际释放量。",
+        "code": "LOG_EVERY_N(WARNING, 100)\n    << \"event=partition_prune_deferred namespace=\" << ns\n    << \" partition_id=\" << partition_id << \" floor=\" << floor\n    << \" first_batch=\" << batch << \" count=\" << count\n    << \" leader_term=\" << fence.term << \" error=\" << result;"
+      }
+    ]
+  },
+  {
+    "id": "lease",
+    "name": "Store 租约与副本隔离",
+    "area": "SubMaster HA",
+    "lead": "同一端点可能经历进程换代。先确定实例身份，再检查隔离写入和本地视图。",
+    "keys": "endpoint · instance · segment",
+    "pts": [
+      {
+        "src": "ms",
+        "lo": 5017,
+        "hi": 5017,
+        "level": "ERROR",
+        "title": "挂载校验",
+        "pos": "NoF 挂载读取 Store 注册失败或得到空实例。",
+        "rate": "挂载失败时",
+        "log": "NoF Store lease missing: store03:9001",
+        "value": "定位到挂载之前的注册检查。先核实 Store 是否已注册及 etcd 是否可以读取。",
+        "note": "现有文本把查询失败与空值合并。需额外保留 registration 错误码才能定因。",
+        "code": "LOG(ERROR) << \"NoF Store lease missing: \" << segment.te_endpoint;"
+      },
+      {
+        "src": "cl",
+        "lo": 1600,
+        "hi": 1604,
+        "level": "WARNING",
+        "title": "续租失败",
+        "pos": "StoreLeaseThreadMain 发现 KeepAliveOnce 失败，清除本地旧租约前保存快照。",
+        "rate": "第一次失败及恢复",
+        "log": "event=store_keepalive_failed instance=s3g2 rpc_ms=1002 lock_wait_ms=2 error=ETCD_OPERATION_ERROR",
+        "value": "区分等待 Store 租约锁与真正的续租 RPC 变慢。结合后续租约重建结果判断是否换代。",
+        "note": "锁内只采集值。失败不等于旧租约已经过期，不记录完整租约凭证。",
+        "suggest": "LOG(WARNING) << \"event=store_keepalive_failed instance=\" << instance_alias\n             << \" rpc_ms=\" << rpc_ms << \" lock_wait_ms=\" << wait_ms\n             << \" error=\" << error;",
+        "code": "if (store_lease_id_ != 0 &&\n    EtcdHelper::KeepAliveOnce(store_lease_id_, 1000) !=\n        ErrorCode::OK) {\n    store_lease_id_ = 0;\n}"
+      },
+      {
+        "src": "cv",
+        "lo": 3062,
+        "hi": 3064,
+        "level": "WARNING",
+        "title": "隔离与恢复",
+        "pos": "ReconcileStoreLeases 比较当前注册实例与段描述符，隔离位写入成功。",
+        "rate": "仅状态变化",
+        "log": "Store segment seg42 isolated after lease reconciliation",
+        "value": "确认控制面已更新 seg42。若相同端点有新进程，继续核对旧段记录里的实例号。",
+        "note": "恢复时同样是 WARNING，正文为 recovered。该行未区分注册缺失与实例不一致。",
+        "code": "LOG(WARNING) << \"Store segment \" << descriptor.segment_id\n             << (live ? \" recovered\" : \" isolated\")\n             << \" after lease reconciliation\";"
+      },
+      {
+        "src": "cv",
+        "lo": 3066,
+        "hi": 3067,
+        "level": "WARNING",
+        "title": "更新推迟",
+        "pos": "设置隔离状态失败且错误不为事务比较失败。",
+        "rate": "失败分支",
+        "log": "Store isolation update deferred: segment=seg42 error=ETCD_OPERATION_ERROR",
+        "value": "发现了应变化的段，但更新尚未成功。结合 etcd 健康记录检查控制面。",
+        "note": "前面的全量加载失败会直接返回。缺少这行不代表巡检成功。",
+        "code": "LOG(WARNING) << \"Store isolation update deferred: segment=\"\n             << descriptor.segment_id << \" error=\" << result;"
+      },
+      {
+        "src": "ms",
+        "lo": 15745,
+        "hi": 15748,
+        "level": "INFO",
+        "title": "本地生效",
+        "pos": "刷新本地隔离集合后，对比新旧集合，仅在发生改变时输出摘要。",
+        "rate": "变化时汇总",
+        "log": "event=store_isolation_applied revision=231 segments_added=1 endpoints_added=0 elapsed_ms=37",
+        "value": "控制面已经隔离但业务仍异常时，判断本地是否看到新视图，检查是否扩大到同端点的其他段。",
+        "note": "集合混有段和端点名称，应在构造阶段分别统计，不能把集合大小当成段数。",
+        "suggest": "LOG(INFO) << \"event=store_isolation_applied revision=\" << revision\n          << \" segments_added=\" << added_segments\n          << \" endpoints_added=\" << added_endpoints << \" elapsed_ms=\" << ms;",
+        "code": "{\n    std::unique_lock<std::shared_mutex> lock(invalid_endpoints_mutex_);\n    store_isolated_endpoints_ = std::move(isolated);\n}"
+      }
+    ]
+  },
+  {
+    "id": "watchdog",
+    "name": "Watchdog 故障处置",
+    "area": "SubMaster HA",
+    "lead": "观察、确认、隔离和重启分别取证。先看运行模式，再判断进程是否真的退出。",
+    "keys": "generation · event · pid",
+    "pts": [
+      {
+        "src": "wd",
+        "lo": 637,
+        "hi": 642,
+        "level": "WARNING",
+        "title": "故障报告",
+        "pos": "report 根据故障类型和确认状态判断是否输出。",
+        "rate": "变化或间隔 30 秒",
+        "log": "fault=business-stalled confirmed=False mode=automatic",
+        "value": "判断守护进程观察到了哪类停滞。business-stalled 要结合预期有业务、服务运行中、业务与完成计数都停滞检查。",
+        "note": "observe 模式仅观察。当前规则并非所有故障都能在连续三次后进入 confirmed。",
+        "code": "LOG.warning(\n    \"fault=%s confirmed=%s mode=%s\",\n    fault,\n    confirmed,\n    \"automatic\" if self.automatic else \"observe\",\n)"
+      },
+      {
+        "src": "wd",
+        "lo": 740,
+        "hi": 745,
+        "level": "WARNING",
+        "title": "隔离决策",
+        "pos": "admission.fence 返回后，向目标发送终止信号之前。",
+        "rate": "每次处置",
+        "log": "event=evt-82 generation=17 isolation=confirmed",
+        "value": "对齐进程代际与隔离事件。confirmed 表示取得该次隔离确认，随后才尝试发送 SIGKILL。",
+        "note": "不能据此直接认定进程已退出或接管已完成。budget 和 replaced 走其他保护逻辑。",
+        "code": "LOG.warning(\n    \"event=%s generation=%s isolation=%s\",\n    pending[\"event\"],\n    pending[\"generation\"],\n    result,\n)"
+      },
+      {
+        "src": "wd",
+        "lo": 554,
+        "hi": 554,
+        "level": "INFO",
+        "title": "拉起进程",
+        "pos": "创建子进程后报告命令模式和进程号。",
+        "rate": "进程启动时",
+        "log": "started mode=--launch-master pid=19308",
+        "value": "把新 PID 与注册日志、分区就绪记录串起来，可区分拉起失败和拉起后卡住。",
+        "note": "启动成功仍需确认新进程可以接单，不能用 PID 替代业务健康。",
+        "code": "LOG.info(\"started mode=%s pid=%d\", args[2], process.pid)"
+      }
+    ]
+  },
+  {
+    "id": "peer",
+    "name": "端口发现与握手",
+    "area": "URMA",
+    "lead": "先核对探测安装和对端发布，再判断链路图是否更新、端口是否被撤回。",
+    "keys": "peer · publication_epoch",
+    "pts": [
+      {
+        "src": "ub",
+        "lo": 1454,
+        "hi": 1461,
+        "level": "INFO",
+        "title": "安装完成",
+        "pos": "UB Transport 安装成功返回前，记录探测路径数与代际。",
+        "rate": "安装时",
+        "log": "UB installed: probe_links=8 probe_generation=3 pool_generation=7",
+        "value": "确认安装时发现的路径规模。若远低于预期，先检查设备筛选、配置和对端发布。",
+        "note": "probe_links 不是健康路径数。pool_generation 来自首个 Context，不能代表所有端口。",
+        "code": "LOG(INFO) << \"UB installed: probe_links=\"\n          << (probe_manager ? probe_manager->pathCount() : 0)\n          << \" probe_generation=\"\n          << (probe_manager ? probe_manager->probeGeneration() : 0)\n          << \" pool_generation=\"\n          << (contexts.empty() || !contexts.front()\n                  ? 0\n                  : contexts.front()->incarnation());"
+      },
+      {
+        "src": "peer",
+        "lo": 585,
+        "hi": 586,
+        "level": "WARNING",
+        "title": "握手失败",
+        "pos": "握手 RPC 失败、注册表将对端标为 stale 后。",
+        "rate": "每 100 次命中",
+        "log": "UB probe handshake failed: peer=42 status=…",
+        "value": "判断是对端控制信息未取到，还是业务数据传输失败。先查对端服务和握手连接。",
+        "note": "这是控制面失败，不足以宣布该对端的每条物理链路断开。",
+        "code": "LOG_EVERY_N(WARNING, 100) << \"UB probe handshake failed: peer=\" << peer\n                          << \" status=\" << status.ToString();"
+      },
+      {
+        "src": "peer",
+        "lo": 713,
+        "hi": 717,
+        "level": "INFO",
+        "title": "接收发布",
+        "pos": "applyResponse 接收新发布，调用 refreshPeerEdges 之前。",
+        "rate": "新发布生效时",
+        "log": "UB probe publication applied: peer=42 node_incarnation=8 topology_epoch=3 publication_epoch=19 ports=2",
+        "value": "对比重启前后实例号、拓扑版本和匹配端口数，判断发布是否换代。",
+        "note": "发布已应用，但下一步刷新链路图仍可能失败。",
+        "code": "LOG(INFO) << \"UB probe publication applied: peer=\" << peer\n          << \" node_incarnation=\" << binding.node_incarnation\n          << \" topology_epoch=\" << binding.topology_epoch\n          << \" publication_epoch=\" << binding.publication_epoch\n          << \" ports=\" << matched;"
+      },
+      {
+        "src": "peer",
+        "lo": 724,
+        "hi": 726,
+        "level": "WARNING",
+        "title": "刷新失败",
+        "pos": "refreshPeerEdges 失败，保留原图等待后续刷新。",
+        "rate": "每 100 次命中",
+        "log": "UB probe graph update failed: peer=42 status=…",
+        "value": "对端已成功握手但选路仍旧时，优先查本地拓扑刷新与同步结果。",
+        "note": "不能只检索握手失败。这个分支末尾仍返回 OK。",
+        "code": "LOG_EVERY_N(WARNING, 100)\n    << \"UB probe graph update failed: peer=\" << peer\n    << \" status=\" << status.ToString();"
+      },
+      {
+        "src": "reg",
+        "lo": 116,
+        "hi": 118,
+        "level": "WARNING",
+        "title": "端口撤回",
+        "pos": "注册表首次把缺失的端口标为 withdrawn 之前。",
+        "rate": "首次撤回",
+        "log": "UB probe port withdrawn: peer=42 port=2 missing=3",
+        "value": "业务路径减少时，确认对端发布是否连续缺少端口。",
+        "note": "端口撤回是发布层判断。还要确认远端配置变化和物理端口状态。",
+        "code": "LOG(WARNING) << \"UB probe port withdrawn: peer=\"\n             << publication.segment << \" port=\" << port.id\n             << \" missing=\" << port.missing_publications;"
+      }
+    ]
+  },
+  {
+    "id": "health",
+    "name": "探测隔离与恢复",
+    "area": "URMA",
+    "lead": "当前分支中，业务路径故障可以直接触发隔离。探测成功后还需检查节点、端口和配置门禁。",
+    "keys": "local_nic · peer · remote_nic · fault_epoch",
+    "pts": [
+      {
+        "src": "p",
+        "lo": 1553,
+        "hi": 1557,
+        "level": "WARNING",
+        "title": "参数错误",
+        "pos": "onBusinessPathErrorResolved 识别出 kParamError 后直接返回。",
+        "rate": "每 100 次命中",
+        "log": "UB probe: local parameter/length/permission business error on local_nic=1 peer=42 remote_nic=2; not isolating the path",
+        "value": "优先核对长度、权限和内存注册。这类业务错误不会从此分支触发链路隔离。",
+        "note": "本地参数错误和探测收到 LOCAL_ACCESS_ERROR 的处理不同。",
+        "code": "LOG_EVERY_N(WARNING, 100)\n    << \"UB probe: local parameter/length/permission business error on \"\n       \"local_nic=\"\n    << key.local_nic << \" peer=\" << key.segment_id\n    << \" remote_nic=\" << key.remote_nic << \"; not isolating the path\";"
+      },
+      {
+        "src": "p",
+        "lo": 277,
+        "hi": 288,
+        "level": "INFO",
+        "title": "进入隔离",
+        "pos": "emitEffects 统一打印健康状态变化。业务 kPathFault 分支在第 1598 行推进故障代际。",
+        "rate": "状态变化",
+        "log": "UB probe path state: local_nic=1 peer=42 remote_nic=2 topo_epoch=3 target_epoch=8 from=HEALTHY to=ISOLATED reason=business_path_error fault_epoch=4 consecutive_failures=0 backoff_ns=0",
+        "value": "reason 直接指出是业务先触发隔离。按同一条边和 fault_epoch 追踪随后的验证任务。",
+        "note": "已隔离的边重复报错不会为每次失败递增故障代际。Context 故障按端口处理。",
+        "code": "LOG(INFO) << \"UB probe path state: local_nic=\"\n          << transition.version.path.local_nic\n          << \" peer=\" << transition.version.path.segment_id\n          << \" remote_nic=\" << transition.version.path.remote_nic\n          << \" topo_epoch=\" << transition.version.topology_epoch\n          << \" target_epoch=\" << transition.version.target_epoch\n          << \" from=\" << linkHealthName(transition.from)\n          << \" to=\" << linkHealthName(transition.to)\n          << \" reason=\" << transition.reason\n          << \" fault_epoch=\" << transition.fault_epoch\n          << \" consecutive_failures=\" << transition.consecutive_failures\n          << \" backoff_ns=\" << transition.backoff_ns;"
+      },
+      {
+        "src": "p",
+        "lo": 1123,
+        "hi": 1126,
+        "level": "WARNING",
+        "title": "验证失败",
+        "pos": "applyLocked 收到探测 LOCAL_ACCESS_ERROR 后统计连续失败和退避。",
+        "rate": "每 100 次命中",
+        "log": "UB probe path local access error: local_nic=1 peer=42 remote_nic=2 topo_epoch=3 target_epoch=8 failures=2 backoff_ns=2000000000",
+        "value": "普通模式下首次连续失败会请求退休探测 Lane，此后保留稳定探测资源并复查，退避上限为 4 个探测间隔。",
+        "note": "探测 ACK 超时走另一条分支。不能把所有失败都按相同的重建频率解释。",
+        "code": "LOG_EVERY_N(WARNING, 100)\n    << \"UB probe path local access error: \" << pathText(version)\n    << \" failures=\" << runtime.consecutive_failures\n    << \" backoff_ns=\" << runtime.backoff_ns;"
+      },
+      {
+        "src": "pr",
+        "lo": 1194,
+        "hi": 1199,
+        "level": "INFO",
+        "title": "探测重建",
+        "pos": "Standalone provider 更新本地探测 Lane 代际后。",
+        "rate": "重建成功",
+        "log": "UB standalone probe provider: rebuilt probe lane 1/42/2 generation 7 -> 8",
+        "value": "按本地端口、对端和远端端口追踪新旧代际。重建持续出现时检查是否陷入反复重建。",
+        "note": "这里只说明探测通道已替换，不是业务 Jetty 补齐，也不能证明链路恢复。",
+        "code": "LOG(INFO) << \"UB standalone probe provider: rebuilt probe lane \"\n          << request.path.path.local_nic << \"/\"\n          << request.path.path.segment_id << \"/\"\n          << request.path.path.remote_nic << \" generation \"\n          << request.generation << \" -> \"\n          << port->config.generation;"
+      },
+      {
+        "src": "p",
+        "lo": 1053,
+        "hi": 1057,
+        "level": "WARNING",
+        "title": "恢复受阻",
+        "pos": "探测已成功但 externalGateOk 为假，只增加计数并安排下次验证。建议首次阻塞时输出。",
+        "rate": "首次与变化",
+        "log": "event=ub_probe_gate_blocked local_nic=1 peer=42 remote_nic=2 node_ok=1 port_ok=0 profile_ok=1",
+        "value": "探测能通却停在 RECOVERING 时，直接定位到端口门禁没有打开。",
+        "note": "在锁内保存三个标志，锁外输出。等后续看到同代 HEALTHY 再结束告警。",
+        "suggest": "LOG(WARNING) << \"event=ub_probe_gate_blocked local_nic=\" << nic\n             << \" peer=\" << peer << \" remote_nic=\" << remote\n             << \" node_ok=\" << node_ok << \" port_ok=\" << port_ok\n             << \" profile_ok=\" << profile_ok;",
+        "code": "// Probe proved liveness, but an external gate is closed:\n// stay RECOVERING and keep proving liveness on the normal\n// interval (design §10.3).\n++stats_.probe_gate_blocked_by_external;\nruntime.next_probe_ns = now_ns + params_.intervalNs();"
+      },
+      {
+        "src": "p",
+        "lo": 277,
+        "hi": 288,
+        "level": "INFO",
+        "title": "回到健康",
+        "pos": "探测成功先从 ISOLATED 进入 RECOVERING，通过外部门禁后再发布 HEALTHY。",
+        "rate": "状态变化",
+        "log": "UB probe path state: local_nic=1 peer=42 remote_nic=2 topo_epoch=3 target_epoch=8 from=RECOVERING to=HEALTHY reason=probe_success fault_epoch=4 consecutive_failures=0 backoff_ns=0",
+        "value": "确认这条边通过了健康判断，再查选路、可借成员和首笔成功业务。",
+        "note": "查看同一故障代际，避免把旧端口生成的成功记录当作新端口已恢复。",
+        "code": "LOG(INFO) << \"UB probe path state: local_nic=\"\n          << transition.version.path.local_nic\n          << \" peer=\" << transition.version.path.segment_id\n          << \" remote_nic=\" << transition.version.path.remote_nic\n          << \" topo_epoch=\" << transition.version.topology_epoch\n          << \" target_epoch=\" << transition.version.target_epoch\n          << \" from=\" << linkHealthName(transition.from)\n          << \" to=\" << linkHealthName(transition.to)\n          << \" reason=\" << transition.reason\n          << \" fault_epoch=\" << transition.fault_epoch\n          << \" consecutive_failures=\" << transition.consecutive_failures\n          << \" backoff_ns=\" << transition.backoff_ns;"
+      }
+    ]
+  },
+  {
+    "id": "send",
+    "name": "选路与可靠传输",
+    "area": "URMA",
+    "lead": "一次写超时要分别回答硬件有没有接收、业务结果是什么、旧资源是否已经安全。",
+    "keys": "token · slice · attempt",
+    "pts": [
+      {
+        "src": "w",
+        "lo": 2043,
+        "hi": 2052,
+        "level": "WARNING",
+        "title": "选路被拒",
+        "pos": "候选为空且失效边数等于组合数时。",
+        "rate": "按 leaseSampleEvery",
+        "log": "UB endpoint select denied: task=1001 slice=3 policy=declared candidates=2 healthy=0 health_denied=0 denied{adjacency=0,invalid_edge=2,scope=0,quota=0}",
+        "value": "这里的候选都因边失效被淘汰。优先核对声明邻接以及此前反复出现的参数或内存错误。",
+        "note": "日志中的 task 来源是指针值，样例已替换。跨进程不能用它关联。",
+        "code": "LOG_EVERY_N(WARNING, params_.observability.leaseSampleEvery())\n    << \"UB endpoint select denied: task=\"\n    << reinterpret_cast<uint64_t>(pending.task.get())\n    << \" slice=\" << pending.slice->snapshot().id\n    << \" policy=\" << (route.adjacency.enforced ? \"declared\" : \"legacy\")\n    << \" candidates=\" << combinations << \" healthy=\" << rails.size()\n    << \" health_denied=\" << health_denied\n    << \" denied{adjacency=\" << adjacency_denied\n    << \",invalid_edge=\" << invalid_edge_denied\n    << \",scope=\" << scope_denied << \",quota=0}\";"
+      },
+      {
+        "src": "w",
+        "lo": 1113,
+        "hi": 1120,
+        "level": "INFO",
+        "title": "推迟发包",
+        "pos": "logBusinessSummary 约每 5 秒竞争一次输出机会，有业务或排空统计时汇总。",
+        "rate": "周期摘要 · 节选",
+        "log": "UB business: queued=4 parked=12 submit_rejected=0 defer[k=0,quota=2,pool=91,path=0] wakeup[k=0,…",
+        "value": "比较相邻窗口，若 pool 增量占主导，优先查 Jetty 租用、删除和补池。若 path 增长则转查可用路径。",
+        "note": "queued、parked 是当前深度，defer 是计数。累计计数要看增量。",
+        "code": "LOG(INFO) << \"UB business: queued=\" << stats.queue_depth\n          << \" parked=\" << stats.parked_depth\n          << \" submit_rejected=\" << stats.submit_backpressure\n          << \" defer[k=\" << stats.defer_pending[0]\n          << \",quota=\" << stats.defer_pending[1]\n          << \",pool=\" << stats.defer_pending[2]\n          << \",path=\" << stats.defer_pending[3]\n          << \"] wakeup[k=\" << stats.defer_epoch_wakeup[0]\n          // … 后续统计字段省略"
+      },
+      {
+        "src": "w",
+        "lo": 2875,
+        "hi": 2878,
+        "level": "WARNING",
+        "title": "接收不明",
+        "pos": "post 返回后不能确定硬件是否接收，暂时保留 WR 引用。",
+        "rate": "每 100 次命中",
+        "log": "UB post acceptance is unknown; retaining WR owners until a CQE or fence settles token 812",
+        "value": "以内层 token 查对应完成或安全排空证据。特别要防止把未确认的写当成没有执行。",
+        "note": "此时不能根据错误返回直接重发或释放内存。",
+        "code": "LOG_EVERY_N(WARNING, 100)\n    << \"UB post acceptance is unknown; retaining WR owners until a \"\n       \"CQE or fence settles token \"\n    << record->core.token;"
+      },
+      {
+        "src": "w",
+        "lo": 3582,
+        "hi": 3594,
+        "level": "WARNING",
+        "title": "业务超时",
+        "pos": "业务 deadline 走故障回调并报告路径异常后。",
+        "rate": "每 100 次命中",
+        "log": "UB business deadline timeout: token=812 task=1001 slice=3 attempt=1 local_nic=1 remote_device=2 remote_segment=42 jetty_gen=7 lane_gen=18 posted_age_us=45200 deadline_us=40000",
+        "value": "从 token 找本次请求和故障成员。超过预算约 5.2 ms 时，进一步核对 Poll 间隔及排空调度是否延后。",
+        "note": "超额时间包含软件发现与处置延迟，不能当作纯硬件时延。",
+        "code": "LOG_EVERY_N(WARNING, 100)\n    << \"UB business deadline timeout: token=\" << record.token\n    << \" task=\"\n    << reinterpret_cast<uint64_t>(business->pending.task.get())\n    << \" slice=\" << business->attempt.slice_id\n    << \" attempt=\" << business->attempt.attempt\n    << \" local_nic=\" << record.path.local_nic\n    << \" remote_device=\" << record.path.remote_nic\n    << \" remote_segment=\" << record.path.segment_id\n    << \" jetty_gen=\" << record.jetty_generation\n    << \" lane_gen=\" << business->pooled_lane.lane_generation\n    << \" posted_age_us=\" << age_us\n    << \" deadline_us=\" << params_.slice_timeout_ms * 1000ULL;"
+      },
+      {
+        "src": "w",
+        "lo": 3505,
+        "hi": 3519,
+        "level": "INFO",
+        "title": "最终结算",
+        "pos": "onSettle 在一次尝试已有逻辑判定后，列出接收、执行和资源安全三类结果。",
+        "rate": "每 1000 次命中",
+        "log": "UB completion settled: token=812 kind=business path=local=1 segment=42 remote=2 generation=7 acceptance=unknown terminal=TIMEOUT outcome=TIMEOUT execution=unknown resources=safe opcode=write retryable=0",
+        "value": "即使旧资源已安全，执行结果仍可未知。此例不能把 resources=safe 当成允许重试。",
+        "note": "按次数抽取可能漏掉目标 token。建议执行未知和证据矛盾首次独立留样。",
+        "code": "LOG_EVERY_N(INFO, 1000)\n    << \"UB completion settled: token=\" << record.token\n    << \" kind=\" << recordKindName(record.kind)\n    << \" path=\" << recordPathText(record.path)\n    << \" generation=\" << record.jetty_generation << \" acceptance=\"\n    << postAcceptanceName(record.acceptance.load(std::memory_order_relaxed))\n    << \" terminal=\" << completionOutcomeName(record.terminal.outcome)\n    << \" outcome=\" << logicalOutcomeName(outcome)\n    << \" execution=\" << executionOutcomeKindName(record.executionOutcome())\n    << \" resources=\" << resourceSafetyKindName(record.resourceSafety())\n    << \" opcode=\"\n    << (record.opcode == RequestOpCode::kRead\n            ? \"read\"\n            : (record.opcode == RequestOpCode::kWrite ? \"write\" : \"?\"))\n    << \" retryable=\" << (record.logical_retryable ? 1 : 0);"
+      }
+    ]
+  },
+  {
+    "id": "pool",
+    "name": "Jetty 借用与归还",
+    "area": "URMA",
+    "lead": "先看本地发送池能否租用，再用池代际、成员代际和 Jetty 编号确认是否正确归还。",
+    "keys": "device_key · pool_gen · lane_gen",
+    "pts": [
+      {
+        "src": "pool",
+        "lo": 178,
+        "hi": 188,
+        "level": "INFO",
+        "title": "借用成功",
+        "pos": "SendJettyPool 成功借出成员，verbose_events 分支。",
+        "rate": "详细模式",
+        "log": "UB pool lease: device_key=ub0 pool_gen=7 lane_gen=18 jetty=41 task=1001 slice=3 attempt=1 jfc=2 credit=81 idle_before=4 in_use_before=2 status=ok",
+        "value": "建立分片、尝试、物理 Jetty、完成队列和额度之间的关联。",
+        "note": "正常路径频率高。只在限定复现窗口看明细，同一 ID 复用时要同时核对代际。",
+        "code": "LOG(INFO)\n    << \"UB pool lease: device_key=\" << device_key_\n    << \" pool_gen=\" << pool_generation\n    << \" lane_gen=\" << lane_generation\n    << \" jetty=\" << lane_jetty\n    << \" task=\" << attempt.task_id\n    << \" slice=\" << attempt.slice_id\n    << \" attempt=\" << attempt.attempt_generation\n    << \" jfc=\" << chosen_jfc << \" credit=\" << credit_token\n    << \" idle_before=\" << idle_before\n    << \" in_use_before=\" << in_use_before << \" status=ok\";"
+      },
+      {
+        "src": "pool",
+        "lo": 224,
+        "hi": 231,
+        "level": "INFO",
+        "title": "没有可借成员",
+        "pos": "池内未找到可租用的成员，详细模式输出 miss。",
+        "rate": "详细模式",
+        "log": "UB pool lease: device_key=ub0 pool_gen=7 task=1001 slice=3 attempt=2 idle_before=0 in_use_before=6 status=miss reason=no_leaseable_member",
+        "value": "比较 idle 与 in_use，判断是业务短时占满，还是容量长期缺失。",
+        "note": "一次 miss 不是链路故障。持续等待时再查 retired、draining、creating 和预算。",
+        "code": "LOG(INFO) << \"UB pool lease: device_key=\" << device_key_\n          << \" pool_gen=\" << pool_key.context_incarnation\n          << \" task=\" << attempt.task_id\n          << \" slice=\" << attempt.slice_id\n          << \" attempt=\" << attempt.attempt_generation\n          << \" idle_before=\" << idle_before\n          << \" in_use_before=\" << in_use_before\n          << \" status=miss reason=no_leaseable_member\";"
+      },
+      {
+        "src": "pool",
+        "lo": 586,
+        "hi": 591,
+        "level": "INFO",
+        "title": "归还结果",
+        "pos": "归还分支记录完成门禁结果和归还后空闲数。",
+        "rate": "详细模式",
+        "log": "UB pool return: device_key=ub0 pool_gen=7 lane_gen=18 jetty=41 gate=pass idle_after=4",
+        "value": "与借出记录按同一代际对齐，确认一次使用后空闲容量是否回升。",
+        "note": "按次数采样时借出和归还未必成对。不能仅凭缺一行认定泄漏。",
+        "code": "LOG(INFO) << \"UB pool return: device_key=\" << device_key_\n          << \" pool_gen=\" << member->pool_key.context_incarnation\n          << \" lane_gen=\" << member->lane.lane_generation\n          << \" jetty=\" << member->lane.jetty_id\n          << \" gate=\" << (completion_gate_passed ? \"pass\" : \"fail\")\n          << \" idle_after=\" << idle_after;"
+      },
+      {
+        "src": "pool",
+        "lo": 556,
+        "hi": 561,
+        "level": "ERROR",
+        "title": "重复归还",
+        "pos": "池成员状态与本次归还预期不一致，命中 double return 保护。",
+        "rate": "异常分支",
+        "log": "UB pool double return: device_key=ub0 pool_gen=7 lane_gen=18 jetty=41 state=2",
+        "value": "核对超时与自然完成竞争、同一成员是否重复释放，以及旧代请求是否晚到。",
+        "note": "先核实 pool_gen、lane_gen 和原生 ID。不要按 Jetty 数字单独统计。",
+        "code": "LOG(ERROR) << \"UB pool double return: device_key=\" << device_key_\n           << \" pool_gen=\" << member->pool_key.context_incarnation\n           << \" lane_gen=\" << member->lane.lane_generation\n           << \" jetty=\" << member->lane.jetty_id << \" state=\"\n           << static_cast<int>(\n                  member->state.load(std::memory_order_relaxed));"
+      }
+    ]
+  },
+  {
+    "id": "retire",
+    "name": "故障排空与补池",
+    "area": "URMA",
+    "lead": "成员退出服务后，排空、删除和补池各有独立的成功条件。下面的卡点包含不同故障分支。",
+    "keys": "pool_gen · lane_gen · jetty",
+    "pts": [
+      {
+        "src": "pool",
+        "lo": 670,
+        "hi": 677,
+        "level": "WARNING",
+        "title": "成员退休",
+        "pos": "成员离开 InUse 并推进 error_epoch，向控制器移交前打印。",
+        "rate": "每次退休",
+        "log": "UB pool retire: device_key=ub0 pool_gen=7 lane_gen=18 jetty=41 reason=fault state=5 epoch=2",
+        "value": "确认成员已停止正常复用。用 lane_gen 和原生 Jetty 编号跟踪后续排空与删除。",
+        "note": "此刻尚未证明 beginDrain 成功。下一步先排除登记失败。",
+        "code": "LOG(WARNING) << \"UB pool retire: device_key=\" << device_key_\n             << \" pool_gen=\" << member->pool_key.context_incarnation\n             << \" lane_gen=\" << member->lane.lane_generation\n             << \" jetty=\" << member->lane.jetty_id\n             << \" reason=\" << member->retire_reason << \" state=\"\n             << static_cast<int>(\n                    member->state.load(std::memory_order_relaxed))\n             << \" epoch=\" << member->error_epoch;"
+      },
+      {
+        "src": "d",
+        "lo": 292,
+        "hi": 305,
+        "level": "WARNING",
+        "title": "定位等待",
+        "pos": "控制器依据 modify、marker、软件发送队列、责任收敛和 finish 状态选择下一步。建议阶段超时后留样。",
+        "rate": "慢阶段首次",
+        "log": "event=ub_drain_stalled native_id=41 generation=18 stage=WAIT_MARKER elapsed_ms=220 jfc=2",
+        "value": "若停在 WAIT_MARKER，先查 JFC 是否推进、对应发送方向标记是否能匹配。若已进 FLUSH，查软件排空。",
+        "note": "启动时间取阶段进入时刻。不得为了诊断额外消费一次 JFC，也不得把超时当作安全证明。",
+        "suggest": "LOG(WARNING) << \"event=ub_drain_stalled native_id=\" << id\n             << \" generation=\" << generation << \" stage=\" << stage\n             << \" elapsed_ms=\" << age_ms << \" jfc=\" << jfc;",
+        "code": "} else if (!entry->modify_done) {\n    step = Step::kModify;\n} else if (!entry->marker_seen) {\n    // Waiting for the poller; nothing to do until the marker arrives.\n    step = Step::kIdle;\n} else if (!entry->software_sq_empty) {\n    entry->state = DrainState::kDraining;\n    step = Step::kFlush;\n} else if (!entry->responsibility_converged) {\n    step = Step::kConvergence;\n} else if (!entry->finish_done) {\n    step = Step::kFinish;\n} else {\n    step = Step::kReady;"
+      },
+      {
+        "src": "d",
+        "lo": 523,
+        "hi": 525,
+        "level": "WARNING",
+        "title": "排空隔离",
+        "pos": "无法完成可信排空，通知池将该成员隔离。",
+        "rate": "每 100 次命中",
+        "log": "UB pooled Jetty drain quarantined: drain deadline exceeded (retire_timeout_ms) native_id=41 generation=18",
+        "value": "该成员未获得安全删除条件。若连续失败，还要查控制器是否已停用异步排空。",
+        "note": "隔离分支不会自然等价于删除成功。此条只说明总截止时间已到。",
+        "code": "LOG_EVERY_N(WARNING, 100) << \"UB pooled Jetty drain quarantined: \" << reason\n                          << \" native_id=\" << lane.jetty_id\n                          << \" generation=\" << lane.lane_generation;"
+      },
+      {
+        "src": "pool",
+        "lo": 950,
+        "hi": 955,
+        "level": "WARNING",
+        "title": "删除待重试",
+        "pos": "finishDelete 收到 retained，原生句柄仍有效，等待退避重试。",
+        "rate": "每 100 次命中",
+        "log": "UB pool member delete retained: device_key=ub0 pool_gen=7 lane_gen=19 jetty=42 retry_attempts=3",
+        "value": "区分已经具备删除条件但硬件仍保留句柄，与前一步尚未排空。当前预算仍被占用。",
+        "note": "后续找同一代的 outcome=consumed。unknown 与 retained 的回收策略不同。",
+        "code": "LOG_EVERY_N(WARNING, 100)\n    << \"UB pool member delete retained: device_key=\" << device_key_\n    << \" pool_gen=\" << member->pool_key.context_incarnation\n    << \" lane_gen=\" << member->lane.lane_generation\n    << \" jetty=\" << member->lane.jetty_id\n    << \" retry_attempts=\" << member->delete_retry_attempts;"
+      },
+      {
+        "src": "pool",
+        "lo": 925,
+        "hi": 929,
+        "level": "INFO",
+        "title": "删除完成",
+        "pos": "原生删除返回 consumed，池已处理成员和预算。",
+        "rate": "每 100 次命中",
+        "log": "UB pool member deleted: device_key=ub0 pool_gen=7 lane_gen=19 jetty=42 outcome=consumed",
+        "value": "确认旧句柄已经由底层消费，核对设备预算是否恢复。",
+        "note": "删除成功与替代成员创建是两件事。缺少此行也可能是按次数限频。",
+        "code": "LOG_EVERY_N(INFO, 100)\n    << \"UB pool member deleted: device_key=\" << device_key_\n    << \" pool_gen=\" << member->pool_key.context_incarnation\n    << \" lane_gen=\" << member->lane.lane_generation\n    << \" jetty=\" << member->lane.jetty_id << \" outcome=consumed\";"
+      },
+      {
+        "src": "pool",
+        "lo": 1230,
+        "hi": 1235,
+        "level": "INFO",
+        "title": "计划补池",
+        "pos": "refillPass 持锁计算缺口，解锁后在详细模式输出，再执行创建。",
+        "rate": "详细模式",
+        "log": "UB pool refill: device_key=ub0 pool_gen=7 desired=6 idle=1 in_use=3 creating=0 deficit=2",
+        "value": "当前计划尝试创建两个成员。若计划频繁出现但可服务容量不回升，转查预算与创建失败。",
+        "note": "deficit 是本轮计划量，不是已成功发布的数量。",
+        "code": "LOG(INFO) << \"UB pool refill: device_key=\" << device_key_\n          << \" pool_gen=\" << log.key.context_incarnation\n          << \" desired=\" << log.desired << \" idle=\" << log.idle\n          << \" in_use=\" << log.in_use\n          << \" creating=\" << log.creating\n          << \" deficit=\" << log.deficit;"
+      },
+      {
+        "src": "pool",
+        "lo": 376,
+        "hi": 379,
+        "level": "WARNING",
+        "title": "预算不足",
+        "pos": "createAndPublish 尚未调用 provider 创建就发现原生预算耗尽。",
+        "rate": "每 100 次命中",
+        "log": "UB pool member create failed: device_key=ub0 pool_gen=7 reason=budget_exhausted",
+        "value": "先检查旧成员是否尚未删除、是否存在隔离积压。若 reason=provider，再查真实创建返回码。",
+        "note": "不要仅调大 desired。应同时看同设备探测、业务和目标资源的占用。",
+        "code": "LOG_EVERY_N(WARNING, 100)\n    << \"UB pool member create failed: device_key=\" << device_key_\n    << \" pool_gen=\" << pool_key.context_incarnation\n    << \" reason=budget_exhausted\";"
+      },
+      {
+        "src": "pool",
+        "lo": 472,
+        "hi": 476,
+        "level": "V1",
+        "title": "新成员发布",
+        "pos": "createAndPublish 校验并发布成功，记录新代际。",
+        "rate": "VLOG 1",
+        "log": "UB pool member created: device_key=ub0 pool_gen=7 lane_gen=23 jetty=53 jfc=2",
+        "value": "确认补池至少成功了一次，随后查新成员是否可借、队列是否消退。",
+        "note": "初始预创建也走此路径，需要和补池计划时间对齐。",
+        "code": "VLOG(1) << \"UB pool member created: device_key=\" << device_key_\n        << \" pool_gen=\" << member->pool_key.context_incarnation\n        << \" lane_gen=\" << member->lane.lane_generation\n        << \" jetty=\" << member->lane.jetty_id\n        << \" jfc=\" << member->jfc_index;"
+      }
+    ]
+  },
+  {
+    "id": "poll",
+    "name": "Poll 延迟与超时排空",
+    "area": "URMA",
+    "lead": "本分支的 Poll 循环先查探测再查业务。独立完成队列不等于线程隔离。",
+    "keys": "poller · jfc · token",
+    "pts": [
+      {
+        "src": "w",
+        "lo": 984,
+        "hi": 993,
+        "level": "INFO",
+        "title": "轮询摘要",
+        "pos": "pollingLoop 依次处理探测、业务、超时扫描后，按约一秒窗口汇总。",
+        "rate": "MC_LOG_SAMPLED",
+        "log": "trace_id[none] ub_poller_stats poller=0 business_jfcs=4 probe_jfcs=2 poll_calls=68000 empty_polls=67000 completions=1230 poll_us=9240 max_batch=16 idle_sleeps=21",
+        "value": "确认业务与探测队列规模和空轮询占比。比较故障前后完成量及单位调用成本。",
+        "note": "统计没有按角色拆分。poll_us 是累计值，不能直接用于判断单次尾延迟。",
+        "code": "MC_LOG_SAMPLED(INFO)\n    << \"ub_poller_stats poller=\" << poller_index\n    << \" business_jfcs=\" << business_slots_.size()\n    << \" probe_jfcs=\" << probe_slots_.size()\n    << \" poll_calls=\" << poll_stats.calls\n    << \" empty_polls=\" << poll_stats.empty\n    << \" completions=\" << poll_stats.completions\n    << \" poll_us=\" << poll_stats.elapsed_ns / 1000.0\n    << \" max_batch=\" << poll_stats.max_batch\n    << \" idle_sleeps=\" << idle_sleeps;"
+      },
+      {
+        "src": "w",
+        "lo": 3823,
+        "hi": 3825,
+        "level": "WARNING",
+        "title": "扫描等锁",
+        "pos": "scanTimeouts 获取 endpoint_drain_mutex_；后台 runTimeoutFence 第 3853 行也获取此锁。",
+        "rate": "超过阈值后汇总",
+        "log": "event=ub_scan_slow poller=0 lock_wait_us=42000 scan_us=35 poll_gap_us=42500",
+        "value": "若锁等待与轮询空窗同时拉长，优先查控制执行器持锁运行的 fence。分开测量等锁时间与真正扫描耗时。",
+        "note": "只是可验证的性能风险。必须和同窗口的 fence 持锁时长对照，不能凭一行判死锁。",
+        "suggest": "LOG(WARNING) << \"event=ub_scan_slow poller=\" << index\n             << \" lock_wait_us=\" << wait_us << \" scan_us=\" << scan_us\n             << \" poll_gap_us=\" << gap_us;",
+        "code": "std::lock_guard<std::mutex> drain_lock(endpoint_drain_mutex_);\nif (!timeout_scans_enabled_.load(std::memory_order_acquire)) return;\nconst uint64_t now = steadyNowNs();"
+      },
+      {
+        "src": "w",
+        "lo": 3896,
+        "hi": 3897,
+        "level": "ERROR",
+        "title": "排空未证实",
+        "pos": "runTimeoutFenceLocked 执行 quiesce 后未能建立安全证明。",
+        "rate": "每 100 次命中",
+        "log": "Cannot establish UB timeout drain fence: …",
+        "value": "在途记录仍可能保留，等待自然完成或后续重试。检查同 JFC 的健康请求是否也在变慢。",
+        "note": "这里是超时 fence 路径，不能与 JettyDrainController 的普通异步排空混为一谈。",
+        "code": "LOG_EVERY_N(ERROR, 100)\n    << \"Cannot establish UB timeout drain fence: \" << status.ToString();"
+      },
+      {
+        "src": "p",
+        "lo": 2227,
+        "hi": 2229,
+        "level": "WARNING",
+        "title": "探测超时",
+        "pos": "ProbeLinkManager::scanTimeouts 未等到探测完成，责任仍不明。",
+        "rate": "每 100 次命中",
+        "log": "UB probe completion timeout (unknown responsibility): local_nic=1 peer=42 remote_nic=2 topo_epoch=3 target_epoch=8 fault_epoch=4 probe_seq=22 jetty_gen=7 area_epoch=3 campaign=11/2",
+        "value": "检查该通道和 Poll 是否仍推进，再核对旧代完成与通道重建。",
+        "note": "软件到期不等于收到硬件 ACK 超时完成。需要分别统计两类证据。",
+        "code": "LOG_EVERY_N(WARNING, 100)\n    << \"UB probe completion timeout (unknown responsibility): \"\n    << probeKeyText(record->key);"
+      }
+    ]
+  }
+];
+const $=s=>document.querySelector(s), view=$('#view'), nav=$('#nav');
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const icon=(k,n=17)=>'<svg width="'+n+'" height="'+n+'" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+({
+search:'M21 21l-5-5M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0Z',
+menu:'M3 6h18M3 12h18M3 18h18',
+list:'M4 3h16v18H4zM8 8h8M8 12h8M8 16h5',
+next:'M4 12h16m-6-6 6 6-6 6',
+out:'M14 4h6v6M20 4l-9 9M9 5H4v15h15v-5',
+paper:'M6 9V3h12v6M6 17H3V9h18v8h-3M6 14h12v7H6zM17 11.5h1',
+copy:'M9 9h12v12H9zM15 6V3H3v12h3',
+link:'M10 14a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-2 2M14 10a4 4 0 0 0-6 0l-4 4a4 4 0 0 0 6 6l2-2'
+})[k]+'"/></svg>';
+const seq=i=>String(i+1).padStart(2,'0'),tag=(name,c='')=>'<span class="tag '+c+'">'+esc(name)+'</span>';
+const label=p=>p.level==='V1'?'VLOG(1)':p.level, severity=p=>tag(label(p),p.level);
+const ref=(k,l,h)=>'https://github.com/ma-xiang/Supercache/blob/d7267916fb0a54d3bce4fce7d46be92ad4d6c07f/'+files[k]+'#L'+l+(h&&h!=l?'-L'+h:'');
+const anchor=(url,txt)=>'<a target="_blank" rel="noopener" href="'+url+'">'+txt+icon('out',13)+'</a>';
+const additions={
+  "cvm": [
+    {"src":"cv","lo":3078,"hi":3093,"level":"WARNING","title":"Leader 周期变慢","pos":"Leader 刷新分配、重读输入、扫描租约和调度时分别计时，连同提前返回的阶段一起结算。","rate":"慢周期首条 + 30s","log":"event=cvm_leader_tick_slow master=sm02 leader_term=9 stage=store_scan cost_ms=1240 total_ms=1310 result=ok","value":"区分 Leader 控制循环停顿和单个分区等待。","note":"只量实际执行的阶段。扫描每五秒才有机会执行，不能把未执行记为零耗时。","suggest":"if (emit) {\n    LOG(WARNING) << \"event=cvm_leader_tick_slow\"\n        << \" master=\" << d.master\n        << \" leader_term=\" << d.leader_term\n        << \" stage=\" << d.stage\n        << \" cost_ms=\" << d.cost_ms\n        << \" total_ms=\" << d.total_ms\n        << \" result=\" << d.result;\n}","code":"if (leader_ring_refresh_pending_) {\n    if (!RefreshPartitionAssignmentsCache()) {\n        return;\n    }\n    leader_ring_refresh_pending_ = false;\n    ReconcileRole();\n}\nif (!RefreshLeaderInputs()) {\n    return;\n}\nif (std::chrono::steady_clock::now() >= next_store_lease_scan_) {\n    ReconcileStoreLeases();\n    next_store_lease_scan_ = std::chrono::steady_clock::now() +\n                             std::chrono::seconds(5);\n}\nif (ReconcileAssignments(members)) {"},
+    {"src":"cv","lo":3139,"hi":3147,"level":"INFO","title":"解除自隔离","pos":"控制循环完成注册、视图与续租检查后，比较前后 CanServe()，仅记录运行中从禁止服务到允许服务的变化。","rate":"每次解除一次","log":"event=cvm_self_fence_exit master=sm02 registration_rev=182 reconciled=1 keepalive_age_ms=82 blocked_ms=3450","value":"可量出依赖恢复到服务重新开放的额外成本。","note":"进程停止也会改变 IsSelfFenced()。必须检查运行状态，且分区 Ready 另行确认。","suggest":"if (emit) {\n    LOG(INFO) << \"event=cvm_self_fence_exit\"\n        << \" master=\" << d.master\n        << \" registration_rev=\" << d.registration_rev\n        << \" reconciled=\" << d.reconciled\n        << \" keepalive_age_ms=\" << d.keepalive_age_ms\n        << \" blocked_ms=\" << d.blocked_ms;\n}","code":"} else if (!etcd_unavailable_.load()) {\n    if (!registration_reconciled_.load() &&\n        RefreshPartitionAssignmentsCache()) {\n        ReconcileRole();\n        registration_reconciled_.store(true);\n    }\n    if (GetMillisSinceLastKeepalive() < 1000) {\n        keepalive_lost_.store(false);\n    }"}
+  ],
+  "handoff": [
+    {"src":"cv","lo":1531,"hi":1539,"level":"WARNING","title":"候选尚未就绪","pos":"选择 kWaitForStandby 并持续超过观察窗口后，按分区汇总等待原因与时长。","rate":"超过 5s 后每 30s","log":"event=partition_takeover_wait partition_id=37 epoch=6 leader_term=9 live_standby=1 stalled=0 waited_ms=5150","value":"解释原主消失后为什么没有 takeover 事件。","note":"没有取得进度时写 unknown。只有明确的落后证据才能记录落后量。","suggest":"if (emit) {\n    LOG(WARNING) << \"event=partition_takeover_wait\"\n        << \" partition_id=\" << d.partition_id\n        << \" epoch=\" << d.epoch\n        << \" leader_term=\" << d.leader_term\n        << \" live_standby=\" << d.live_standby\n        << \" stalled=\" << d.stalled\n        << \" waited_ms=\" << d.waited_ms;\n}","code":"    // A live standby without a confirmed stall can still catch up.\n    should_wait = true;\n}\nconst auto path = ChooseTakeoverPath(\n    !next.empty(), has_live_standby, has_stalled_standby,\n    should_wait);\nif (path == TakeoverPath::kWaitForStandby) {\n    continue;\n}"},
+    {"src":"sv","lo":893,"hi":896,"level":"WARNING","title":"Ready 被去重","pos":"在 reported_epoch 命中时比对上次成功报告时另存的注册版本与本次版本，变化时留证。","rate":"同一版本对一次","log":"event=partition_ready_skipped partition_id=37 epoch=7 last_registration_rev=100 registration_rev=182 reason=EPOCH_ALREADY_REPORTED","value":"同一个 epoch 下租约或注册换代可能需要补报，能区分本地跳过和 RPC 失败。","note":"还需在成功路径保存上一版身份。记录差异不会修复补报逻辑，未知历史不能猜为零。","suggest":"if (emit) {\n    LOG(WARNING) << \"event=partition_ready_skipped\"\n        << \" partition_id=\" << d.partition_id\n        << \" epoch=\" << d.epoch\n        << \" last_registration_rev=\" << d.last_registration_rev\n        << \" registration_rev=\" << d.registration_rev\n        << \" reason=\" << d.reason;\n}","code":"if (state.reported_epoch == assignment.epoch || !state.replica ||\n    !state.replica->caught_up()) {\n    return;\n}"},
+    {"src":"cv","lo":1721,"hi":1727,"level":"INFO","title":"改选接管节点","pos":"备用恢复路径切换归属的 CAS 成功后。","rate":"切换成功时","log":"event=partition_recovery_alternate partition_id=37 from=sm02 to=sm03 epoch=8","value":"说明之前的候选已被替换，检索应转到新节点与新 epoch。","note":"新目标还要安装并报告 Ready。不能沿用旧主的完成证据。","code":"if (error == ErrorCode::OK) {\n    changed = true;\n    LOG(INFO) << \"event=partition_recovery_alternate\"\n              << \" partition_id=\" << a.partition_id\n              << \" from=\" << a.primary_id << \" to=\" << sid\n              << \" epoch=\" << result.epoch;\n}"}
+  ],
+  "move": [
+    {"src":"cv","lo":2387,"hi":2396,"level":"INFO","title":"受理迁移请求","pos":"手动队列调用 StartPartitionMigration 后，按请求区分启动、已是目标、拒绝和等待重试。","rate":"每次决策变化","log":"event=partition_move_decision request_seq=61 partition_id=37 target=sm02 decision=noop reason=ALREADY_OWNER","value":"区分无须迁移和创建意图失败，解释为何没有后续切换日志。","note":"request_seq 是控制序号，同一批还需分区和目标。自动均衡不伪造手动请求号。","suggest":"if (emit) {\n    LOG(INFO) << \"event=partition_move_decision\"\n        << \" request_seq=\" << d.request_seq\n        << \" partition_id=\" << d.partition_id\n        << \" target=\" << d.target\n        << \" decision=\" << d.decision\n        << \" reason=\" << d.reason;\n}","code":"const auto err = assignment\n                     ? StartPartitionMigration(*assignment, members,\n                                               request.target_id,\n                                               request.force, detail)\n                     : ErrorCode::ETCD_KEY_NOT_EXIST;\nif (err == ErrorCode::OK &&\n    detail != \"target already owns this partition\") {\n    inflight.insert(request.partition_id);\n    receiving.insert(request.target_id);\n    planned_targets.insert_or_assign(request.partition_id,"},
+    {"src":"cv","lo":2331,"hi":2335,"level":"WARNING","title":"迁移回滚","pos":"目标离线或迁移超时后，回滚归属的条件写成功。","rate":"回滚成功时","log":"Partition migration rolled back partition_id=37, failures=2, auto_pinned=0","value":"看出近期失败次数和是否自动固定。","note":"缺少触发原因和失败的 CAS。配合下一条设计辨别目标掉线与超时。","code":"LOG(WARNING)\n    << \"Partition migration rolled back partition_id=\"\n    << intent.partition_id\n    << \", failures=\" << failures.size() << \", auto_pinned=\"\n    << (failures.size() >= kRebalanceMaxFailures);"},
+    {"src":"cv","lo":2324,"hi":2330,"level":"WARNING","title":"回滚未生效","pos":"保存 CASSwitchPartitionOwner 返回值，失败时在锁外记录原始触发原因和写入错误，成功时给原回滚日志补相同身份。","rate":"首错 + 30s","log":"event=partition_rollback_failed partition_id=37 epoch=6 target=sm02 leader_term=9 trigger=TARGET_GONE error=ETCD_TRANSACTION_FAIL","value":"确认回滚是否实际写入。反复冲突时检查 Leader 任期和归属版本。","note":"失败后仍需读取正常流程的后续视图才能判断最终归属，不为日志额外读 etcd。","enhance":true,"suggest":"if (emit) {\n    LOG(WARNING) << \"event=partition_rollback_failed\"\n        << \" partition_id=\" << d.partition_id\n        << \" epoch=\" << d.epoch\n        << \" target=\" << d.target\n        << \" leader_term=\" << d.leader_term\n        << \" trigger=\" << d.trigger\n        << \" error=\" << d.error;\n}","code":"PartitionAssign rollback;\nif (EtcdViewStore::CASSwitchPartitionOwner(\n        ns, current, current.primary_id, PartitionState::kStable,\n        {}, rollback, nullptr, fence, {}, true, nullptr,\n        &failures) == ErrorCode::OK) {\n    leader_inputs_generation_.fetch_add(1);\n    rebalance_requested_ = true;"}
+  ],
+  "put": [
+    {"src":"mc","lo":934,"hi":943,"level":"INFO","title":"路由重试结果","pos":"对刷新、切换、再调 RPC 的每个出口统一记录阶段和结果，成功按原请求采样，失败独立限频。","rate":"采样或失败首条","log":"event=route_retry_result trace_id=7102 partition_id=37 stage=rpc retry=1 refresh_us=245 status=ok","value":"把客户端消耗拆为路由刷新、换主和业务 RPC。","note":"STALE_ROUTE 与 PARTITION_MIGRATING 的处理不同，后者应另记 backoff 次数和累计等待。","enhance":true,"suggest":"if (emit) {\n    LOG(INFO) << \"event=route_retry_result\"\n        << \" trace_id=\" << d.trace_id\n        << \" partition_id=\" << d.partition_id\n        << \" stage=\" << d.stage\n        << \" retry=\" << d.retry\n        << \" refresh_us=\" << d.refresh_us\n        << \" status=\" << d.status;\n}","code":"const auto t_retry = std::chrono::steady_clock::now();\nauto retry_result = invoke_rpc<ServiceMethod, ReturnType>(args...);\nif (timing) {\n    timing->rpc_retry_us =\n        std::chrono::duration_cast<std::chrono::microseconds>(\n            std::chrono::steady_clock::now() - t_retry)\n            .count();\n}\npt_retry.End(retry_result ? 0 : -1);\nreturn retry_result;"},
+    {"src":"cl","lo":7897,"hi":7906,"level":"INFO","title":"副本数据传输","pos":"Client::TransferData 的明细诊断开启且采样命中后，记录本次提交与等待。","rate":"诊断开关 + 采样","log":"transfer_data_breakdown trace_id=7102 op=write replica=memory strategy=TRANSFER_ENGINE slices=4 bytes=4096 submit_us=50 wait_us=780 total_us=830 status=0","value":"PutStart 与 PutEnd 之间的时间可拆到数据搬运，长等待可继续查 UB。","note":"一次请求可能有多个副本。缺少明细也可能是采样未命中或提前返回。","code":"MC_LOG(INFO) << \"transfer_data_breakdown trace_id=\" << trace_id\n             << \" op=\"\n             << (op_code == TransferRequest::WRITE ? \"write\" : \"read\")\n             << \" replica=\" << replica_kind\n             << \" strategy=\" << strategy\n             << \" slices=\" << slices.size() << \" bytes=\" << bytes\n             << \" submit_us=\" << elapsed_us(transfer_start, submit_end)\n             << \" wait_us=\" << elapsed_us(submit_end, wait_end)\n             << \" total_us=\" << elapsed_us(transfer_start, wait_end)\n             << \" status=\" << static_cast<int>(result);"},
+    {"src":"ms","lo":10376,"hi":10392,"level":"WARNING","title":"非 SubMaster HA 对照","pos":"仅限 !submaster_ha_ 且已启用 OpLog 和 Writer 的分支。PutEnd 在本地更新后尝试入队，失败记录告警，仍可返回成功。","rate":"每次失败","log":"PutEnd: OpLog queue failed for key=demo-42, err=-1","value":"说明非 SubMaster HA 模式下可能存在已可见但未入队的记录。不能用它解释 SubMaster HA 路径。","note":"示例错误值仅作格式说明。建议去掉裸 key，补请求标识和分区，故障风暴时聚合。","code":"if (!submaster_ha_ && enable_oplog_ && ordered_oplog_writer_) {\n    SpDiag::PerfPoint pt_object_oplog(PerfKey::MASTER_PUT_END_OBJECT_OPLOG,\n                                      SpDiag::PerfLevel::MODULE);\n    pt_object_oplog.Start();\n    std::string payload = SerializeMetadataForOpLog(metadata);\n    auto result = AppendOpLogVisibleBeforeDurable(\n        OpType::PUT_END, object_id.tenant_id.value(), key, payload);\n    pt_object_oplog.End(result ? 0 : -1);\n    if (!result) {\n        LOG(WARNING) << \"PutEnd: OpLog queue failed for key=\" << key\n                     << \", err=\" << static_cast<int>(result.error());\n    }\n}\nif (advanced_primary_write) {\n    import_write->Accept();\n}\nreturn {};"},
+    {"src":"ms","lo":10254,"hi":10267,"level":"INFO","title":"关联本地序号","pos":"SubMaster HA 的 PutEnd 先入队，成功时建议给现有 RPC 摘要补本地序号。入队失败会直接返回错误，给失败日志补 stage=enqueue，不填序号。","rate":"成功按请求采样","log":"event=put_oplog_link trace_id=7102 partition_id=37 producer=sm02 registration_rev=182 local_seq=8102 enqueue=ok","value":"从请求跳到后台批次，圈定故障前已入队但未确认的区间。","note":"此时还不知道最终 batch 和分区 seq。禁止在前台等待持久化或伪造对应关系。","enhance":true,"suggest":"if (emit) {\n    LOG(INFO) << \"event=put_oplog_link\"\n        << \" trace_id=\" << d.trace_id\n        << \" partition_id=\" << d.partition_id\n        << \" producer=\" << d.producer\n        << \" registration_rev=\" << d.registration_rev\n        << \" local_seq=\" << d.local_seq\n        << \" enqueue=\" << d.enqueue;\n}","code":"SpDiag::PerfPoint pt_object_oplog(PerfKey::MASTER_PUT_END_OBJECT_OPLOG,\n                                  SpDiag::PerfLevel::MODULE);\npt_object_oplog.Start();\nauto result = AppendOpLogVisibleBeforeDurable(\n    OpType::PUT_END, object_id.tenant_id.value(), key,\n    SerializeMetadataForOpLogFromReplicaDescriptors(\n        metadata, completed,\n        replace_checksum ? object_meta.object_checksum\n                         : metadata.GetPart(0).checksum(),\n        session_id));\npt_object_oplog.End(result ? 0 : -1);\nif (!result) {\n    return tl::make_unexpected(result.error());\n}"},
+    {"src":"cl","lo":3888,"hi":3899,"level":"WARNING","title":"撤销处理结果","pos":"按 finalize_decision 选择撤销时，沿用 operation_id，记录副本类型、原始失败与 PutRevoke 结果。","rate":"失败首条 + 30s","log":"event=put_revoke_result trace_id=7102 operation_id=29 replica=MEMORY cause=TRANSFER_FAILED revoke=failed error=RPC_FAIL","value":"区分数据写失败与清理再次失败，找出遗留 PROCESSING 的候选。","note":"仅当需要撤销时记录。成功撤销按恢复记一次，不能据此宣称整个 Put 成功。","enhance":true,"suggest":"if (emit) {\n    LOG(WARNING) << \"event=put_revoke_result\"\n        << \" trace_id=\" << d.trace_id\n        << \" operation_id=\" << d.operation_id\n        << \" replica=\" << d.replica\n        << \" cause=\" << d.cause\n        << \" revoke=\" << d.revoke\n        << \" error=\" << d.error;\n}","code":"if (finalize_decision.revoke_type.has_value()) {\n    SpDiag::PerfPoint pt_revoke(PerfKey::PUT_SINGLE_PUT_REVOKE,\n                                SpDiag::PerfLevel::MODULE);\n    pt_revoke.Start();\n    auto revoke_result = master_client_.PutRevoke(\n        key, *finalize_decision.revoke_type, put_start.operation_id);\n    pt_revoke.End(revoke_result ? 0 : -1);\n    if (!revoke_result) {\n        LOG(ERROR) << \"Failed to revoke put operation\";\n        pt_full.End(-1);\n        return tl::unexpected(revoke_result.error());\n    }"}
+  ],
+  "oplog": [
+    {"src":"ms","lo":17661,"hi":17679,"level":"WARNING","title":"事务超时回读","pos":"TxnCompareAndPut 报错后沿用现有批次逐项比对，保留原错误、比对数量及首个异常分区。","rate":"首错 + 30s","log":"event=oplog_txn_verify producer=sm02 local_batch=53 txn=ETCD_OPERATION_ERROR streams=3 checked=3 proof=all_match","value":"区分提交应答丢失、内容不匹配和读取失败。","note":"回读错误也要在提前返回前留证。只有全部匹配才可作为该批次的成功依据。","suggest":"if (emit) {\n    LOG(WARNING) << \"event=oplog_txn_verify\"\n        << \" producer=\" << d.producer\n        << \" local_batch=\" << d.local_batch\n        << \" txn=\" << d.txn\n        << \" streams=\" << d.streams\n        << \" checked=\" << d.checked\n        << \" proof=\" << d.proof;\n}","code":"auto err = EtcdHelper::TxnCompareAndPut(compares, puts);\nif (err == ErrorCode::ETCD_OPERATION_ERROR ||\n    err == ErrorCode::ETCD_TRANSACTION_FAIL) {\n    // A timeout may have committed the whole transaction. Batch keys are\n    // immutable and retain the exact records built for this retry.\n    bool all_match = true;\n    for (const auto& [partition_id, stream] : streams) {\n        const auto& pending = partition_oplog_pending_.at(partition_id);\n        std::string value;\n        const auto read = backend.Get(pending.batch_key, value);\n        if (read != ErrorCode::OK &&\n            read != ErrorCode::ETCD_KEY_NOT_EXIST) {\n            return read;\n        }\n        all_match = all_match && read == ErrorCode::OK &&\n                    value == pending.batch_value;\n    }\n    if (all_match) {\n        err = ErrorCode::OK;"},
+    {"src":"wr","lo":714,"hi":729,"level":"INFO","title":"批次与请求关联","pos":"Writer 组批后用采样条目建立本地序号到批次的映射，同时保存排队和事务时间。","rate":"沿用入口采样","log":"event=oplog_batch_link producer=sm02 registration_rev=182 local_seq=8102 local_batch=53 partition_id=37 queue_us=720 txn_us=3400 attempt=2","value":"用 producer、注册版本和本地批次定位等待发生在组批前还是后端。","note":"跨分区混合批次需要逐条映射采样项；本地序号不能直接和分区 last_seq 比较。被过滤条目应标 rejected。","suggest":"if (emit) {\n    LOG(INFO) << \"event=oplog_batch_link\"\n        << \" producer=\" << d.producer\n        << \" registration_rev=\" << d.registration_rev\n        << \" local_seq=\" << d.local_seq\n        << \" local_batch=\" << d.local_batch\n        << \" partition_id=\" << d.partition_id\n        << \" queue_us=\" << d.queue_us\n        << \" txn_us=\" << d.txn_us\n        << \" attempt=\" << d.attempt;\n}","code":"                const auto& attempt = surviving ? *surviving : batch;\n                ErrorCode err = attempt.entries.empty()\n                                    ? ErrorCode::OK\n                                    : impl_->write_batch(attempt,\n                                                         expected_prefix);\n#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS\n                const auto txn_latency_us =\n                    std::chrono::duration_cast<std::chrono::microseconds>(\n                        Impl::Clock::now() - txn_started_at)\n                        .count();\n                HAMetricManager::instance().observe_batch_record_txn_latency_us(\n                    txn_latency_us);\n#endif\n                if (err == ErrorCode::OK) {\n                    std::map<ErrorCode, Impl::DurableWaiters> waiters;\n                    TestFailPoint::Wait(\"batch_txn_succeeded_before_callback\");"},
+    {"src":"wr","lo":704,"hi":709,"level":"ERROR","title":"重试预算耗尽","pos":"Writer 进入 kRetryTimeout 终态时，从已保存批次提取首错、累计耗时和在途数量。","rate":"每次终止一次","log":"event=oplog_writer_terminal producer=sm02 local_batch=53 reason=RETRY_TIMEOUT attempts=8 elapsed_ms=10004 waiters=32","value":"区分仍在重试和已经停止推进，解释后续排队拒绝。","note":"终止属于 Writer 实例。恢复必须看到新实例的成功提交，不能用旧请求返回推断。","suggest":"if (emit) {\n    LOG(ERROR) << \"event=oplog_writer_terminal\"\n        << \" producer=\" << d.producer\n        << \" local_batch=\" << d.local_batch\n        << \" reason=\" << d.reason\n        << \" attempts=\" << d.attempts\n        << \" elapsed_ms=\" << d.elapsed_ms\n        << \" waiters=\" << d.waiters;\n}","code":"if (timeout_error.has_value()) {\n    impl_->EnterTerminalState(\n        *timeout_error,\n        OrderedOpLogWriterTerminalReason::kRetryTimeout);\n    return;\n}"}
+  ],
+  "replay": [
+    {"src":"rep","lo":339,"hi":351,"level":"WARNING","title":"拒绝本地检查点","pos":"校验和、反序列化或水位检查失败返回 false 前，按第一个确定的失败条件分类。","rate":"每份异常文件一次","log":"event=checkpoint_rejected partition_id=37 batch=102 floor=110 durable_batch=124 reason=BELOW_FLOOR","value":"能解释为什么走快照或全量路径、恢复为何突变变慢。","note":"文件不存在可属首次启动。校验失败不能读取或输出未验证的对象字段。","suggest":"if (emit) {\n    LOG(WARNING) << \"event=checkpoint_rejected\"\n        << \" partition_id=\" << d.partition_id\n        << \" batch=\" << d.batch\n        << \" floor=\" << d.floor\n        << \" durable_batch=\" << d.durable_batch\n        << \" reason=\" << d.reason;\n}","code":"if (data.empty() || Crc32cValue(data.data(), data.size()) != checksum) {\n    return false;\n}\nCheckpoint checkpoint;\nif (struct_pack::deserialize_to(checkpoint, data) ||\n    checkpoint.version != 1 || checkpoint.batch < floor ||\n    checkpoint.batch > durable.batch_id ||\n    checkpoint.seq > durable.last_seq ||\n    (checkpoint.batch == durable.batch_id &&\n     checkpoint.seq != durable.last_seq) ||\n    (checkpoint.batch == 0) != (checkpoint.seq == 0)) {\n    return false;\n}"},
+    {"src":"sv","lo":1070,"hi":1077,"level":"INFO","title":"回放追平","pos":"从未追平转为 caught_up 时，记录起点、本轮已应用位置和本次观察的目标。","rate":"首次追平及恢复","log":"event=partition_replay_caught_up partition_id=37 epoch=7 standby=sm03 start_batch=119 applied_batch=124 target_batch=124 elapsed_ms=832","value":"计算恢复窗口，区分回放耗时和安装延迟。","note":"追平只对当前观察水位成立。进度键写入、主节点安装和 Ready 仍各有失败路径。","suggest":"if (emit) {\n    LOG(INFO) << \"event=partition_replay_caught_up\"\n        << \" partition_id=\" << d.partition_id\n        << \" epoch=\" << d.epoch\n        << \" standby=\" << d.standby\n        << \" start_batch=\" << d.start_batch\n        << \" applied_batch=\" << d.applied_batch\n        << \" target_batch=\" << d.target_batch\n        << \" elapsed_ms=\" << d.elapsed_ms;\n}","code":"const bool caught_up = state.replica->caught_up();\nif (standby) {\n    ReportStandbyReplayAttempt(\n        assignment, state, applied_batch, caught_up,\n        !state.replica->waiting_for_suffix());\n}\nif (!caught_up) continue;\nClearSnapshotReplayGap(partition_id, state);"},
+    {"src":"sv","lo":874,"hi":881,"level":"ERROR","title":"快照重试耗尽","pos":"发布失败达到重试上限，设置 snapshot_degraded 后。","rate":"到达上限","log":"Partition snapshot job exhausted, partition_id=37, epoch=7, attempts=3, error=ETCD_OPERATION_ERROR","value":"区分单次发布被拒和本轮任务耗尽。","note":"后面还要写任务失败标记。示例次数为模拟值，以实际 kMaxAttempts 为准。","code":"if (++state.snapshot_attempts < kMaxAttempts) {\n    return;\n}\nstate.snapshot_degraded = true;\nLOG(ERROR) << \"Partition snapshot job exhausted, partition_id=\"\n           << job.partition_id << \", epoch=\" << job.owner_epoch\n           << \", attempts=\" << state.snapshot_attempts\n           << \", error=\" << error;"},
+    {"src":"cv","lo":2994,"hi":2999,"level":"INFO","title":"裁剪积压消失","pos":"按分区记录有积压到 committed 且本轮剩余为零的变化。","rate":"清空时一次","log":"event=partition_prune_cleared partition_id=37 leader_term=9 floor=110 deleted=10 remaining=0 blocked_ms=18000","value":"表明此前延迟的删除工作恢复，辅助排查 etcd 空间压力。","note":"剩余为本轮统计，不能推断整个集群可用空间已释放。","suggest":"if (emit) {\n    LOG(INFO) << \"event=partition_prune_cleared\"\n        << \" partition_id=\" << d.partition_id\n        << \" leader_term=\" << d.leader_term\n        << \" floor=\" << d.floor\n        << \" deleted=\" << d.deleted\n        << \" remaining=\" << d.remaining\n        << \" blocked_ms=\" << d.blocked_ms;\n}","code":"auto compares = EtcdViewStore::LeaderCompares(ns, fence);\ncompares.push_back({floor_key, Compare::kValueEquals, raw_floor});\nconst auto result = EtcdHelper::TxnCompareAndPut(compares, {}, keys);\nconst bool committed = result == ErrorCode::OK;\nobserve_backlog(partition_id, committed ? batches - count : batches);\nif (!committed) {"}
+  ],
+  "lease": [
+    {"src":"cl","lo":1605,"hi":1623,"level":"INFO","title":"重建租约","pos":"补领租约后记录端点注册数、失败阶段及撤销结果，所有端点注册成功再报 restored。","rate":"恢复一次，失败限频告警","log":"event=store_lease_rebind instance=s3g2 endpoints=2 registered=2 result=restored elapsed_ms=3100","value":"判断续租失败后是否重新建立全部注册。","note":"同端点旧实例可能再次写入。需结合当前描述符和实际持有者，不能由写成功推断所有权正确。","suggest":"if (emit) {\n    LOG(INFO) << \"event=store_lease_rebind\"\n        << \" instance=\" << d.instance\n        << \" endpoints=\" << d.endpoints\n        << \" registered=\" << d.registered\n        << \" result=\" << d.result\n        << \" elapsed_ms=\" << d.elapsed_ms;\n}","code":"if (store_lease_id_ == 0 &&\n    !store_registered_endpoints_.empty()) {\n    EtcdLeaseId replacement = 0;\n    if (EtcdHelper::GrantLease(10, replacement) == ErrorCode::OK) {\n        bool registered = true;\n        for (const auto& endpoint : store_registered_endpoints_) {\n            if (cvm::EtcdViewStore::RegisterStoreWithLease(\n                    store_lease_namespace_, endpoint,\n                    UuidToString(client_id_), replacement) !=\n                ErrorCode::OK) {\n                registered = false;\n            }\n        }\n        if (registered) {\n            store_lease_id_ = replacement;\n        } else {\n            (void)EtcdHelper::RevokeLease(replacement);\n        }\n    }"},
+    {"src":"cv","lo":3045,"hi":3050,"level":"WARNING","title":"租约视图未知","pos":"加载 Segment 描述符或活动注册失败返回前，区分查询阶段和最近成功扫描年龄。","rate":"首错 + 30s","log":"event=store_scan_unknown master=sm02 stage=active_registrations error=ETCD_OPERATION_ERROR last_good_ms=16000 action=skip","value":"区分本轮无法确认状态与成功查询后确认实例不匹配。","note":"记录已有跳过路径。恢复时以首次完整读成功为准，未取得新视图时不可报告恢复。","suggest":"if (emit) {\n    LOG(WARNING) << \"event=store_scan_unknown\"\n        << \" master=\" << d.master\n        << \" stage=\" << d.stage\n        << \" error=\" << d.error\n        << \" last_good_ms=\" << d.last_good_ms\n        << \" action=\" << d.action;\n}","code":"auto err = EtcdViewStore::LoadAllSegmentDescriptors(ns, descriptors,\n                                                     revision);\nif (err != ErrorCode::OK) return;\nstd::map<std::string, std::string> active;\nerr = EtcdViewStore::LoadActiveStoreRegistrations(ns, active);\nif (err != ErrorCode::OK) return;"}
+  ],
+  "watchdog": [
+    {"src":"wd","lo":473,"hi":483,"level":"WARNING","title":"确认故障依据","pos":"按检测器返回值记录故障类型、失败次数和无进展时长，在监督进程补上代际。","rate":"首条和确认变化","log":"event=watchdog_evidence generation=17 fault=business-stalled failures=3 progress_age_s=33 confirmed=True","value":"区分业务停滞、CVM 停滞、etcd 不可达与进程冻结。","note":"当前确认条件只包括 cvm-stalled、business-stalled 和达到时间门槛的 frozen。其他类别不能只按次数升级。","enhance":true,"suggest":"if emit:\n    LOG.warning(\n        \"event=watchdog_evidence generation=%s fault=%s failures=%s progress_age_s=%s confirmed=%s\",\n        d.generation, d.fault, d.failures, d.progress_age_s, d.confirmed,\n    )","code":"self.successes = 0\nif fault != self.fault:\n    self.fault, self.first, self.failures = fault, now, 0\nself.failures += 1\n# Progress-based failures already count the no-progress window above.\nelapsed = now - self.first\nconfirmed = self.failures >= 3 and (\n    fault in (\"cvm-stalled\", \"business-stalled\")\n    or (fault == \"frozen\" and elapsed >= self.stall_seconds)\n)\nreturn fault, confirmed"},
+    {"src":"wd","lo":669,"hi":674,"level":"WARNING","title":"等待重启许可","pos":"接管未结束或重启预算用尽时，经 report 输出对应阻塞原因。","rate":"同类 30s","log":"fault=awaiting-partition-handoff confirmed=False mode=automatic","value":"说明完成隔离后为何仍未拉起新主，也可查 master-restart-budget。","note":"此处调用 report，格式与级别以故障报告卡片为准。尚未进入 spawn。","code":"if self.admission.handoff_pending(record, now):\n    self.report(\"awaiting-partition-handoff\", False, now)\n    return\nif not budget.available(now):\n    self.report(\"master-restart-budget\", False, now)\n    return"},
+    {"src":"wd","lo":467,"hi":471,"level":"INFO","title":"观察恢复","pos":"连续成功达到三次、清除历史故障前记录首次复位，保留先前故障和代际。","rate":"有旧故障时一次","log":"event=watchdog_detector_reset generation=17 previous=business-stalled successes=3 elapsed_s=41","value":"区分同代自恢复与进程重启，测量检测器恢复时长。","note":"新一代可能没有旧故障状态。用其首次健康响应和相应分区 Ready 验证重启结果。","suggest":"if emit:\n    LOG.info(\n        \"event=watchdog_detector_reset generation=%s previous=%s successes=%s elapsed_s=%s\",\n        d.generation, d.previous, d.successes, d.elapsed_s,\n    )","code":"if fault is None:\n    self.successes += 1\n    if self.successes >= 3:\n        self.fault, self.first, self.failures = None, None, 0\n    return None, False"}
+  ],
+  "peer": [
+    {"src":"ub","lo":1475,"hi":1482,"level":"WARNING","title":"安装回滚失败","pos":"failInstall 调用 shutdownUnlocked 后清理未完成。","rate":"安装回滚失败时","log":"UB transport rollback after a failed install could not release every native resource: …","value":"解释安装失败后再试仍资源不足。","note":"这条只说明清理结果。原始错误由 failInstall 返回给调用者。","code":"auto cleanup = shutdownUnlocked();\nif (!cleanup.ok()) {\n    LOG(WARNING)\n        << \"UB transport rollback after a failed install could \"\n           \"not release every native resource: \"\n        << cleanup.ToString();\n}\nreturn failure;"},
+    {"src":"peer","lo":706,"hi":713,"level":"INFO","title":"忽略过期发布","pos":"在 stale 与 unchanged 统计处分类，按 peer 汇总被丢弃的发布版本。","rate":"有变化时 60s 汇总","log":"event=ub_peer_ignored peer=42 node_incarnation=8 topology_epoch=3 publication_epoch=18 current=19 stale=3 unchanged=51","value":"区分握手成功但收到旧视图和没有收到回应。","note":"相同版本可为正常重复。不同实例间不能只比较 publication_epoch。","suggest":"if (emit) {\n    LOG(INFO) << \"event=ub_peer_ignored\"\n        << \" peer=\" << d.peer\n        << \" node_incarnation=\" << d.node_incarnation\n        << \" topology_epoch=\" << d.topology_epoch\n        << \" publication_epoch=\" << d.publication_epoch\n        << \" current=\" << d.current\n        << \" stale=\" << d.stale\n        << \" unchanged=\" << d.unchanged;\n}","code":"    } else if (stale) {\n        ++stats_.publication_stale;\n    } else {\n        ++stats_.publication_unchanged;\n    }\n}\nif (!applied) return Status::OK();\nLOG(INFO) << \"UB probe publication applied: peer=\" << peer"},
+    {"src":"pr","lo":1091,"hi":1101,"level":"INFO","title":"链路图应用完成","pos":"在 applyEdgeDiffLocked 最终成功出口保存图版本、事件范围和变化数，锁外报告首次变化或前次失败后的成功。","rate":"变更或恢复一次","log":"event=ub_graph_applied graph_epoch=4 event_seq=125 changed=2 edges=8 recovered=1 elapsed_ms=54","value":"将接收发布、实际应用和后续允许选路拆开检查。","note":"refreshPeerEdges 有提前返回 OK 的路径。部分事件失败也可能保留已应用的部分，需记录最后成功 event_seq。","suggest":"if (emit) {\n    LOG(INFO) << \"event=ub_graph_applied\"\n        << \" graph_epoch=\" << d.graph_epoch\n        << \" event_seq=\" << d.event_seq\n        << \" changed=\" << d.changed\n        << \" edges=\" << d.edges\n        << \" recovered=\" << d.recovered\n        << \" elapsed_ms=\" << d.elapsed_ms;\n}","code":"    auto status = availability_sink_->onPoolAvailabilityChange(event);\n    if (!status.ok()) {\n        current_edges_ = std::move(applied);\n        return status;\n    }\n    ++event_seq_;\n    it = applied.erase(it);\n}\n\ncurrent_edges_ = std::move(applied);\nreturn Status::OK();"}
+  ],
+  "health": [
+    {"src":"p","lo":558,"hi":568,"level":"WARNING","title":"探测无法发出","pos":"发布 token 前端口无效、槽满、代际变化或边不存在时，按端口和原因累计。","rate":"持续 5s 后每 30s","log":"event=ub_probe_dispatch_blocked local_nic=1 jetty_gen=8 reason=SLOTS_FULL inflight=8 limit=8 oldest_ms=5300","value":"没有完成事件时，先确认是否真的发出了探测。","note":"槽位瞬时占满属正常流控，调度重新成功后清零并报告等待时长。","suggest":"if (emit) {\n    LOG(WARNING) << \"event=ub_probe_dispatch_blocked\"\n        << \" local_nic=\" << d.local_nic\n        << \" jetty_gen=\" << d.jetty_gen\n        << \" reason=\" << d.reason\n        << \" inflight=\" << d.inflight\n        << \" limit=\" << d.limit\n        << \" oldest_ms=\" << d.oldest_ms;\n}","code":"if (!port->handle_valid ||\n    port->slots.size() >= params_.max_inflight_per_port) {\n    return nullptr;\n}\nif (port->generation != action.jetty_generation) return nullptr;\n\nconst PathVersion& version = action.version;\nPathRuntime* runtime = findPathLocked(version);\nProbeEdgeSupply* edge = findEdgeLocked(version);\nif (runtime == nullptr || edge == nullptr) return nullptr;\nif (edge->area_epoch != action.area_epoch) return nullptr;"},
+    {"src":"p","lo":1007,"hi":1013,"level":"INFO","title":"过期证据被丢弃","pos":"在比较完成记录与当前 jetty、area 和 fault 版本时保存首次失配项，汇总时带样例。","rate":"按原因 60s 汇总","log":"event=ub_probe_stale local_nic=1 peer=42 remote_nic=2 reason=FAULT_EPOCH record_epoch=3 fault_epoch=4 count=16","value":"解释 CQE 成功但健康状态不变，查恢复期间是否频繁换代。","note":"旧证据不能用于当前路径恢复。超时 orphan 的资源结算与更新健康状态应分开统计。","suggest":"if (emit) {\n    LOG(INFO) << \"event=ub_probe_stale\"\n        << \" local_nic=\" << d.local_nic\n        << \" peer=\" << d.peer\n        << \" remote_nic=\" << d.remote_nic\n        << \" reason=\" << d.reason\n        << \" record_epoch=\" << d.record_epoch\n        << \" fault_epoch=\" << d.fault_epoch\n        << \" count=\" << d.count;\n}","code":"if (record.key.jetty_generation != port->second.generation)\n    return StaleReason::kGeneration;\nif (record.key.area_epoch != edge->second.area_epoch)\n    return StaleReason::kEpoch;\nif (record.key.fault_epoch != runtime->second.fault_epoch)\n    return StaleReason::kEpoch;\nreturn StaleReason::kNone;"},
+    {"src":"p","lo":1061,"hi":1076,"level":"WARNING","title":"硬件超时归因","pos":"探测 CQE 被分类为 TIMEOUT 时，给原路径错误日志补来源、路径、代际和退避。","rate":"首条 + 30s","log":"event=ub_probe_failure local_nic=1 peer=42 remote_nic=2 fault_epoch=4 source=ACK_TIMEOUT jetty_gen=7 backoff_ns=2000000000","value":"硬件已回报超时，与软件到期仍没看到 CQE 的处置不同。","note":"在已有退避计算完成后取值。测试模式调度策略不同，不把软件超时直接记成硬件证据。","enhance":true,"suggest":"if (emit) {\n    LOG(WARNING) << \"event=ub_probe_failure\"\n        << \" local_nic=\" << d.local_nic\n        << \" peer=\" << d.peer\n        << \" remote_nic=\" << d.remote_nic\n        << \" fault_epoch=\" << d.fault_epoch\n        << \" source=\" << d.source\n        << \" jetty_gen=\" << d.jetty_gen\n        << \" backoff_ns=\" << d.backoff_ns;\n}","code":"case CompletionCategory::REMOTE_PATH_ERROR:\ncase CompletionCategory::TIMEOUT: {\n    // Provider-side ACK timeout carries a completion and is treated as\n    // a path fault, while the lane is retired too, so both possible\n    // root causes are covered (design §9.3).\n    ++stats_.probe_failure_path;\n    if (test_probe) ++stats_.probe_test_fail;\n    if (completion.category == CompletionCategory::TIMEOUT) {\n        ++stats_.probe_ack_timeout;\n    }\n    if (runtime.health != LinkHealth::kIsolated) {\n        // \"Newly discovered bad\" bumps the fault epoch; failing again\n        // while already isolated is only \"not recovered yet\".\n        ++runtime.fault_epoch;\n        setHealthLocked(version, runtime, LinkHealth::kIsolated,\n                        \"probe_failure\", effects);"},
+    {"src":"p","lo":1513,"hi":1520,"level":"INFO","title":"首笔业务验证","pos":"业务成功通过端点代际校验，且路径为 EligibleUnverified 时，在原状态事件补充验证来源和首次验证耗时。","rate":"每代第一次转换","log":"event=ub_path_verified local_nic=1 peer=42 remote_nic=2 endpoint_gen=8 source=business_success verify_ms=31","value":"解释路径尚未主动探测就已能发业务的情况。","note":"此分支要求原状态可用但未验证。不能把任意业务成功当作解除 ISOLATED 的凭据。","enhance":true,"suggest":"if (emit) {\n    LOG(INFO) << \"event=ub_path_verified\"\n        << \" local_nic=\" << d.local_nic\n        << \" peer=\" << d.peer\n        << \" remote_nic=\" << d.remote_nic\n        << \" endpoint_gen=\" << d.endpoint_gen\n        << \" source=\" << d.source\n        << \" verify_ms=\" << d.verify_ms;\n}","code":"std::lock_guard<std::mutex> lock(mutex_);\nauto version = resolveVersionLocked(\n    key, endpoint_generation, /*require_matching_generation=*/true);\nif (!version) return;\nPathRuntime* runtime = findPathLocked(*version);\nif (runtime == nullptr) return;\nif (runtime->health != LinkHealth::kEligibleUnverified) return;\npublishHealthyLocked(*version, *runtime, \"business_success\", effects);"}
+  ],
+  "send": [
+    {"src":"w","lo":2856,"hi":2863,"level":"INFO","title":"发包身份映射","pos":"post 返回后记录已在调用前保存的任务、切片、尝试和 WR 身份，关联 Jetty 与完成队列。","rate":"按任务采样","log":"event=ub_post_link trace_id=7102 task=1001 slice=3 attempt=1 token=812 jfc=2 pool_gen=7 lane_gen=18 acceptance=unknown post_us=15","value":"从客户端慢请求找到具体业务 WR，区分提交慢和等待 CQE 慢。","note":"需跨任务显式传 trace_id。即使 CQE 先到，也用同一 token 对齐，不能依赖日志先后顺序。","suggest":"if (emit) {\n    LOG(INFO) << \"event=ub_post_link\"\n        << \" trace_id=\" << d.trace_id\n        << \" task=\" << d.task\n        << \" slice=\" << d.slice\n        << \" attempt=\" << d.attempt\n        << \" token=\" << d.token\n        << \" jfc=\" << d.jfc\n        << \" pool_gen=\" << d.pool_gen\n        << \" lane_gen=\" << d.lane_gen\n        << \" acceptance=\" << d.acceptance\n        << \" post_us=\" << d.post_us;\n}","code":"    status = adapter_->post(jetty, {work}, posted_count, acceptance);\n    if (record->pending.task && record->pending.task->traceEnabled()) {\n        record->pending.slice->notePostReturned(steadyNowNs());\n    }\n}\nlogChipBinding(pending, route, worker_index, path, work, jetty,\n               posted_count, status);\nif (posted_count > 1) {"},
+    {"src":"w","lo":4111,"hi":4115,"level":"INFO","title":"重试最终决策","pos":"资源释放后使用 resolveAttempt 的返回值记录是否安排重试以及终态。","rate":"异常或重试首条","log":"event=ub_attempt_resolution token=812 task=1001 slice=3 attempt=1 outcome=TIMEOUT retryable=0 retry_scheduled=0 opcode=write","value":"区分重试许可、计划重试和新尝试真正提交。","note":"只有新 attempt 的 post 才能证明再次发包。执行未知的写不能仅因 fence 成功就推断可重发。","suggest":"if (emit) {\n    LOG(INFO) << \"event=ub_attempt_resolution\"\n        << \" token=\" << d.token\n        << \" task=\" << d.task\n        << \" slice=\" << d.slice\n        << \" attempt=\" << d.attempt\n        << \" outcome=\" << d.outcome\n        << \" retryable=\" << d.retryable\n        << \" retry_scheduled=\" << d.retry_scheduled\n        << \" opcode=\" << d.opcode;\n}","code":"const auto resolution = record.pending.slice->resolveAttempt(\n    record.attempt, outcome, bytes, retryable);\nif (resolution == UbAttemptResolution::kRetryScheduled) {\n    enqueueRetry(record.pending);\n}"},
+    {"src":"w","lo":3293,"hi":3300,"level":"WARNING","title":"提交前到期","pos":"仅在 tryResolveBeforePost(TIMEOUT) 抢到结算权时记录最后阻塞原因和累计排队时间。","rate":"首条 + 30s","log":"event=ub_expired_before_post task=1001 slice=3 attempt=1 reason=POOL_WAIT queue_us=42000 posted=0","value":"没有 token 的超时也能定位到等待配额、路径或池资源。","note":"保留最后一次 defer 原因，未知时写 unknown；尚未 post 不应归因远端 ACK。","suggest":"if (emit) {\n    LOG(WARNING) << \"event=ub_expired_before_post\"\n        << \" task=\" << d.task\n        << \" slice=\" << d.slice\n        << \" attempt=\" << d.attempt\n        << \" reason=\" << d.reason\n        << \" queue_us=\" << d.queue_us\n        << \" posted=\" << d.posted;\n}","code":"void UbWorkers::expirePending(const PendingSlice& pending,\n                              std::atomic<uint64_t>& counter) {\n    if (!pending.slice) return;\n    // Resolve as TIMEOUT without a cancellation request: requestCancellation()\n    // would terminalize the slice as CANCELED, losing why it was dropped.\n    if (pending.slice->tryResolveBeforePost(TIMEOUT)) {\n        counter.fetch_add(1, std::memory_order_relaxed);\n    }"}
+  ],
+  "pool": [
+    {"src":"pool","lo":1032,"hi":1034,"level":"WARNING","title":"租约泄漏","pos":"未正常归还导致旧成员隔离、错误代际推进后。","rate":"每次泄漏","log":"UB pool lease leaked: device_key=ub0 pool_gen=7 lane_gen=18 jetty=41","value":"定位未按正常路径归还导致的可用容量下降。","note":"泄漏已隔离，预算仍可能占用。应继续追踪持有该代 lease 的 task 和 attempt。","code":"LOG(WARNING) << \"UB pool lease leaked: device_key=\" << device_key_\n             << \" pool_gen=\" << pool_generation\n             << \" lane_gen=\" << lane_generation << \" jetty=\" << jetty_id;"},
+    {"src":"pool","lo":155,"hi":167,"level":"INFO","title":"借用恢复","pos":"按桶累计首次 miss 到再次成功借出期间的等待，选择成员成功后记录并清理该桶的告警状态。","rate":"持续短缺恢复一次","log":"event=ub_pool_lease_resumed device_key=ub0 pool_gen=7 bucket=2 misses=92 unavailable_ms=130 in_use=5 idle=1","value":"测量池不可借的时间，结合排队时延判断是否影响上层。","note":"桶的重新可借与原请求成功无直接等价关系。另按 task、slice 和 attempt 关联发包。","suggest":"if (emit) {\n    LOG(INFO) << \"event=ub_pool_lease_resumed\"\n        << \" device_key=\" << d.device_key\n        << \" pool_gen=\" << d.pool_gen\n        << \" bucket=\" << d.bucket\n        << \" misses=\" << d.misses\n        << \" unavailable_ms=\" << d.unavailable_ms\n        << \" in_use=\" << d.in_use\n        << \" idle=\" << d.idle;\n}","code":"        chosen->state = PoolMemberState::kInUse;\n        ++bucket.in_use;\n        ++total_leases_;\n    } else {\n        const size_t serving = bucket.idle.size() + bucket.in_use;\n        can_create =\n            serving + bucket.creating < options_.desired_serving &&\n            bucket.creating < options_.max_creating;\n        if (can_create) ++bucket.creating;\n    }\n}\n\nif (chosen != nullptr) {"}
+  ],
+  "retire": [
+    {"src":"pool","lo":686,"hi":695,"level":"WARNING","title":"排空登记被拒","pos":"beginDrain 失败，保留所属资源并转入 quarantineDrain。","rate":"每 100 次","log":"UB pooled member drain could not begin; keeping it quarantined: …","value":"区分任务根本没登记和登记后等不到 marker。","note":"当前文本缺成员身份，建议与退休事件共用 pool_gen、lane_gen 和 jetty。","code":"const Status begun = controller->beginDrain(request);\nif (begun.ok()) return Status::OK();\n// The drain could not be scheduled (controller stopping or executor\n// full). Keep responsibility: quarantine, never guess and never block.\nLOG_EVERY_N(WARNING, 100)\n    << \"UB pooled member drain could not begin; keeping it \"\n       \"quarantined: \"\n    << begun.ToString();\nreturn quarantineDrain(member->lane,\n                       \"drain begin rejected: \" + begun.ToString());"},
+    {"src":"d","lo":479,"hi":489,"level":"INFO","title":"具备删除条件","pos":"markDeleteReady 时在原锁内截取 lane、JFC 和错误代际，出锁后交给异步日志。","rate":"慢排空结束或采样","log":"event=ub_drain_ready native_id=41 generation=18 jfc=2 error_epoch=2 drain_ms=247 marker_wait_ms=215","value":"表明排空控制器已允许进入删除，区分排空慢和 delete 慢。","note":"标记到达只是其中一步，仍需软件队列清空、责任收敛和 finish。此处不能报告句柄已销毁。","suggest":"if (emit) {\n    LOG(INFO) << \"event=ub_drain_ready\"\n        << \" native_id=\" << d.native_id\n        << \" generation=\" << d.generation\n        << \" jfc=\" << d.jfc\n        << \" error_epoch=\" << d.error_epoch\n        << \" drain_ms=\" << d.drain_ms\n        << \" marker_wait_ms=\" << d.marker_wait_ms;\n}","code":"std::lock_guard<std::mutex> lock(mutex_);\nif (terminalState(entry->state)) return;\nentry->state = DrainState::kDeleteReady;\nlane = entry->lane;\nerror_epoch = entry->error_epoch;\n++stats_.drain_delete_ready;\nnoteDrainSuccessLocked();\nconst uint64_t key = drainKey(entry->jfc_index, entry->lane.jetty_id);\nauto it = entries_.find(key);\nif (it != entries_.end() && it->second.get() == entry.get()) {\n    entries_.erase(it);"},
+    {"src":"pool","lo":958,"hi":971,"level":"ERROR","title":"删除结果不明","pos":"DeleteOutcome 为 kUnknown 且成员已转入隔离时记录句柄保留和预算状态。","rate":"按成员代际首条","log":"event=ub_delete_unknown device_key=ub0 pool_gen=7 lane_gen=18 jetty=41 handle_retained=1 budget_charged=1","value":"定位预算持续不足和隔离成员增长。","note":"与 retained 定时重试分开统计。未知结果不证明对象已释放，也不保证下轮会自动重试。","suggest":"if (emit) {\n    LOG(ERROR) << \"event=ub_delete_unknown\"\n        << \" device_key=\" << d.device_key\n        << \" pool_gen=\" << d.pool_gen\n        << \" lane_gen=\" << d.lane_gen\n        << \" jetty=\" << d.jetty\n        << \" handle_retained=\" << d.handle_retained\n        << \" budget_charged=\" << d.budget_charged;\n}","code":"case DeleteOutcome::Kind::kUnknown: {\n    // Undecidable destruction: keep the handle owned by the member so\n    // a later drain can retry, and keep the budget charged (INV09).\n    ++delete_unknown_;\n    (void)budget_->transition(member->budget,\n                              BudgetObjectState::kQuarantined);\n    std::lock_guard<std::mutex> lock(mutex_);\n    member->state.store(PoolMemberState::kQuarantined,\n                        std::memory_order_release);\n    delete_retry_at_ns_.erase(member->lane.lane_generation);\n    retained_.erase(member->lane.lane_generation);\n    quarantined_.push_back(member);\n    refreshBackpressureLocked();\n    return;"},
+    {"src":"pool","lo":1180,"hi":1192,"level":"WARNING","title":"补池被拦截","pos":"在 tombstone 已满、准入阻塞或桶处于创建退避时累计原因，持续存在缺口才上报。","rate":"持续 5s 后每 30s","log":"event=ub_refill_blocked device_key=ub0 pool_gen=7 reason=TOMBSTONE_FULL deficit=2 blocked_ms=5200","value":"解释有缺口却没有 create 尝试。先查排空责任与容量上限。","note":"停止期间不报短缺。全局拦截时若没有成本可控的缺口快照，使用 unknown，避免锁内扫描所有桶。","suggest":"if (emit) {\n    LOG(WARNING) << \"event=ub_refill_blocked\"\n        << \" device_key=\" << d.device_key\n        << \" pool_gen=\" << d.pool_gen\n        << \" reason=\" << d.reason\n        << \" deficit=\" << d.deficit\n        << \" blocked_ms=\" << d.blocked_ms;\n}","code":"if (stopping_) return;\n// A full tombstone table pauses refill: creating more members cannot free\n// an unproven owner and would only add pressure (design §7.2).\nif (options_.tombstones != nullptr && options_.tombstones->full()) {\n    refreshBackpressureLocked();\n    return;\n}\n// The same holds when the provider proved unable to drain (§9): new\n// members could never be retired either.\nif (admissionBlockedLocked()) {\n    refreshBackpressureLocked();\n    return;\n}"},
+    {"src":"pool","lo":458,"hi":465,"level":"INFO","title":"目标容量恢复","pos":"成员激活入桶或周期检查发现 idle 加 in_use 重新达到目标时，只结束本轮缺口。","rate":"每次补齐一次","log":"event=ub_refill_recovered device_key=ub0 pool_gen=7 bucket=2 desired=6 idle=3 in_use=3 creating=0 gap_ms=286","value":"从首个缺口到实际补齐计时，可定位补池慢和借用压力。","note":"creating 不能计入可服务容量。补齐不证明旧成员删除成功，另核对 quarantined 和预算。","suggest":"if (emit) {\n    LOG(INFO) << \"event=ub_refill_recovered\"\n        << \" device_key=\" << d.device_key\n        << \" pool_gen=\" << d.pool_gen\n        << \" bucket=\" << d.bucket\n        << \" desired=\" << d.desired\n        << \" idle=\" << d.idle\n        << \" in_use=\" << d.in_use\n        << \" creating=\" << d.creating\n        << \" gap_ms=\" << d.gap_ms;\n}","code":"member->state = PoolMemberState::kIdle;\nconst Status activated =\n    budget_->transition(member->budget, BudgetObjectState::kActive);\nif (activated.ok()) {\n    buckets_[pool_key].idle.push_back(member);  // LIFO tail\n    ++created_members_;\n    clearCreateBackoffLocked(pool_key);\n    publish = true;"}
+  ],
+  "poll": [
+    {"src":"w","lo":3852,"hi":3861,"level":"WARNING","title":"定位持锁一方","pos":"从 enqueue 时间开始拆分执行器排队、取锁、quiesce 和锁内总耗时，同时标记 inline 或 control。","rate":"慢调用首条 + 30s","log":"event=ub_fence_slow token=812 mode=control queue_us=120 lock_wait_us=11 quiesce_us=41100 hold_us=41800","value":"把扫描等锁与同进程时间窗口内的持锁操作对齐，判断跨请求放大。","note":"后台路径在解锁后输出，inline 路径在扫描解锁后输出。调用未返回时靠周期进度快照检测，不能只看结束耗时。","suggest":"if (emit) {\n    LOG(WARNING) << \"event=ub_fence_slow\"\n        << \" token=\" << d.token\n        << \" mode=\" << d.mode\n        << \" queue_us=\" << d.queue_us\n        << \" lock_wait_us=\" << d.lock_wait_us\n        << \" quiesce_us=\" << d.quiesce_us\n        << \" hold_us=\" << d.hold_us;\n}","code":"void UbWorkers::runTimeoutFence(const TimeoutFenceJob& job) {\n    std::lock_guard<std::mutex> drain_lock(endpoint_drain_mutex_);\n    runTimeoutFenceLocked(job);\n}\n\nvoid UbWorkers::runTimeoutFenceLocked(const TimeoutFenceJob& job) {\n    // Precondition: endpoint_drain_mutex_ is held by the caller (either the\n    // control executor's runTimeoutFence wrapper or scanTimeouts' inline\n    // degraded path).\n    const std::shared_ptr<BusinessRecord>& record = job.record;"},
+    {"src":"w","lo":3337,"hi":3340,"level":"WARNING","title":"排空任务提交失败","pos":"提交执行器失败后，若记录仍有效则撤销暂时的超时标记。","rate":"每 100 次","log":"UB timeout fence was not scheduled (…); the record keeps its responsibility for the next scan","value":"说明没有进入硬件 fence，下一次扫描可再尝试。","note":"没有控制执行器时还有直接执行路径。任务拒绝、执行慢与硬件失败要分开。","code":"if (still_registered) gate::onFenceFailed(record->core);\nLOG_EVERY_N(WARNING, 100)\n    << \"UB timeout fence was not scheduled (\" << submitted.ToString()\n    << \"); the record keeps its responsibility for the next scan\";"},
+    {"src":"w","lo":3914,"hi":3920,"level":"INFO","title":"排空获得证明","pos":"正常 quiesce 后走 onFenceProven，记录本次耗时、转交完成数和 token。","rate":"失败恢复或慢调用","log":"event=ub_fence_proven token=812 jfc=2 drained=4 attempts=2 elapsed_us=41800","value":"证明此轮取得硬件排空证据，结合重试决策与 Poll 恢复情况判断影响。","note":"CQE 可能先取得结算权。fence 成功不等于原写成功，drained 也不全属于这个 token。","suggest":"if (emit) {\n    LOG(INFO) << \"event=ub_fence_proven\"\n        << \" token=\" << d.token\n        << \" jfc=\" << d.jfc\n        << \" drained=\" << d.drained\n        << \" attempts=\" << d.attempts\n        << \" elapsed_us=\" << d.elapsed_us;\n}","code":"// The erase and the \"is this record still mine?\" check happen in one\n// critical section: if a drained completion already claimed and disposed of\n// the record, this fence must not release the owners again (IN-4).\neraseRecord(record->core.token, record.get());\n// quiesce() is the proof that retry cannot overlap old DMA. The fence\n// evidence then settles TIMEOUT and finalizes once (§6.7).\ngate::onFenceProven(record->core, *this, gate_ctx_);"},
+    {"src":"w","lo":447,"hi":452,"level":"WARNING","title":"停机探测交接","pos":"业务 fence 完成后、停止 Poll 之前，探测仍存在未证实的记录。","rate":"停机分支","log":"UB probe shutdown handed off 2 unproven probe record(s) after draining 15","value":"判断停机时有无未证实资源需要继续托管。","note":"handoff 与释放不同，调用 stop 成功也不能抹去这部分责任。","code":"if (probe_manager_ != nullptr) {\n    const auto drained = probe_manager_->drainBeforePollStop(0);\n    if (!drained.drained) {\n        LOG(WARNING) << \"UB probe shutdown handed off \" << drained.unproven\n                     << \" unproven probe record(s) after draining \"\n                     << drained.settled;"},
+    {"src":"w","lo":495,"hi":502,"level":"INFO","title":"停机阶段结算","pos":"在 stop 各出口收集失败阶段、控制任务等待、join 和池清理结果，锁外汇总。","rate":"每轮 stop 一条","log":"event=ub_stop_result stage=pool_cleanup poll_joined=1 probe_unproven=2 idle_rc=ok quarantine_rc=failed elapsed_ms=1140","value":"区分停在业务 fence、探测交接、线程退出或最终清理。","note":"现有代码忽略两次池清理返回值，需单独保存。提前失败应记未执行阶段，不能改写 stop 返回语义。","suggest":"if (emit) {\n    LOG(INFO) << \"event=ub_stop_result\"\n        << \" stage=\" << d.stage\n        << \" poll_joined=\" << d.poll_joined\n        << \" probe_unproven=\" << d.probe_unproven\n        << \" idle_rc=\" << d.idle_rc\n        << \" quarantine_rc=\" << d.quarantine_rc\n        << \" elapsed_ms=\" << d.elapsed_ms;\n}","code":"for (const auto& context : contexts_) {\n    if (!context) continue;\n    auto pool = context->pooledSendPool();\n    if (!pool) continue;\n    (void)pool->drainIdle();\n    (void)pool->drainQuarantined();\n}\nreturn Status::OK();"}
+  ]
+};
+const plans={
+  "cvm": {"stages":[["启动与注册",[0,1]],["领导与续租",[4,2]],["隔离与重入",[3,5]]],"route":"注册成功后仍需确认视图与租约。Leader 负责分配和调度，只有运行中且通过本地校验才允许服务。","gap":"已有注册和依赖事件，缺少控制周期分段耗时、禁止服务的直接原因和重新开放的时刻。","test":"断开 etcd 后恢复。依赖可达但视图未同步时不应报开放；开放事件应给出注册版本和本轮隔离时长。","next":"handoff"},
+  "handoff": {"stages":[["选取接管者",[5,0]],["安装与上报",[1,6,2]],["超时与改选",[3,7]],["确认稳定",[4]]],"route":"原主失联后，Leader 在等待、热备接管和其他恢复路径中选择。新主追平并安装，Ready 校验通过后由 Leader 条件写回 Stable。","gap":"已有归属变更、安装失败和 Ready 上报。缺口在选主等待、同一 epoch 跳过上报和最终条件写成功。","test":"在安装后更换注册版本，保持 epoch 不变。应能看到补报或去重原因；只有新身份被接受且条件写成功才能报稳定。","next":"replay"},
+  "move": {"stages":[["受理与准备",[4,0]],["追平与切换",[1,2]],["稳定出口",[3]],["失败出口",[5,6]]],"route":"手动请求或自动均衡产生意图，目标满足回放和挂载条件后切主。确认成功后稳定；目标离线或超时可触发回滚。","gap":"已有意图、切主、稳定与成功回滚。需区分无操作、等待原因、回滚尝试失败与真正落地。","test":"分别让目标落后、目标掉线和回滚 CAS 冲突。应能判定仍在等待、已回滚或归属未定，不能同时报同一轮切换与回滚成功。","next":"handoff"},
+  "put": {"stages":[["路由与分配",[0,5,1]],["数据面",[6]],["HA 入队与完成",[8,2,3]],["撤销与其他分支",[9,4,7]]],"route":"客户端获得副本描述符并传输数据，再按副本结果选择 PutEnd 或 PutRevoke。SubMaster HA 普通对象路径先将完成镜像入队，成功后才标记副本完成。入队失败直接返回错误。MoveEnd 与非 SubMaster HA 是独立分支。","gap":"已有 RPC、传输耗时和非 SubMaster HA 入队告警。HA 分支需要补充失败阶段、本地序号、撤销结果和移动失败后的副本状态。","test":"在 HA 模式分别拒绝入队、阻塞后端事务。前者应返回错误；后者可在本地成功时尚无持久化证明。再注入传输失败，核对撤销结果。","next":"oplog"},
+  "oplog": {"stages":[["准入与组批",[0,7]],["拒绝与隔离",[2,3]],["条件写和回读",[6,1,5]],["等待与终止",[4,8]]],"route":"预留容量后有序组批，按分区校验归属和水位，再提交不可变批次与水位。提交不确定时回读核对，按结果完成、重试或终止。","gap":"已有失败、隔离和等待日志。需把本地序号映射到分区批次，记录超时回读证据和重试终态。WaitDurable 只适用于调用它的路径。","test":"模拟事务已成功但应答超时。全部匹配应显示回读确认；有一项未验证不得报整批成功。连续失败应能区分等待和终止。","next":"replay"},
+  "replay": {"stages":[["选择恢复起点",[7,0]],["落后与缺口",[1,2]],["快照任务",[3,4,9,5]],["回放与裁剪",[8,6,10]]],"route":"从可用检查点、快照或日志起点恢复并追赶。出现历史缺口可请求快照。快照发布和后台裁剪各自有条件写，正常回放可直接追平。","gap":"已有基线、停滞、发布与裁剪失败。还需解释基线为何被拒以及追平、裁剪恢复分别用了多久。","test":"构造低于 floor 的检查点，再让快照发布首次失败。能看到基线回退、后续发布或耗尽，追平和裁剪应各自有独立证据。","next":"handoff"},
+  "lease": {"stages":[["挂载与保活",[0,1]],["实例重注册",[5]],["视图与隔离决策",[6,3,2]],["本地应用",[4]]],"route":"Store 维护实例注册，Leader 对照 Segment 描述符和活动实例决定隔离或恢复。SubMaster 应用视图后才影响本地副本选择。","gap":"已有挂载拒绝、隔离决策与写入推迟。还要看保活耗时、重注册完整性、视图未知和实际应用版本。","test":"同端点替换实例并短暂中断查询。读失败期间应记录未知，查询恢复后核对旧实例的 Segment 与新实例可用副本是否被正确区分。","next":"put"},
+  "watchdog": {"stages":[["检测与确认",[0,3]],["隔离与等待",[1,4]],["重启或自恢复",[2,5]]],"route":"守护进程检查健康应答与进展，结合模式决定是否隔离。重启受交接与预算限制。原进程自行恢复和新进程接管是两条路径。","gap":"已有故障结论、隔离、等待及拉起日志。需补确认窗口和检测器复位，跨代关联新 PID、注册及 Ready。","test":"先模拟短暂失联并连续恢复三次，再模拟业务持续无进展。观察模式不得误报已隔离，自动模式区分预算阻塞、拉起与恢复服务。","next":"cvm"},
+  "peer": {"stages":[["安装或回滚",[5,0]],["握手与版本过滤",[1,6,2]],["图更新和撤回",[3,7,4]]],"route":"Transport 安装后获取对端发布，过滤旧版本，再将边变化交给 Provider。持续缺失端口会撤回，新的发布可重新建立边。","gap":"已知发布被接收和更新失败，缺少过期版本分布与图实际应用完成证据。","test":"按新、旧顺序注入两份发布，并使一次图通知失败。旧版本不能覆盖新边；应能确认最后成功的事件序号及后续差异应用结果。","next":"health"},
+  "health": {"stages":[["首次验证与故障分类",[9,0,1]],["调度和证据校验",[6,7]],["失败与重建",[8,2,3]],["门禁与恢复",[4,5]]],"route":"业务路径错误可直接隔离，参数错误单独统计。调度探测后先校验代际，成功可进入 RECOVERING，外部门禁通过才发布健康。","gap":"已有路径状态变化与部分重建事件。缺少发不出探测、过期证据、超时来源和具体门禁的区分。","test":"先注入旧代成功 CQE，再让当前代成功但端口门禁关闭。前者不改变健康，后者停留在恢复中，门禁通过后再核对健康事件。","next":"send"},
+  "send": {"stages":[["选路与排队",[0,1,7]],["提交与接收",[5,2]],["超时与结算",[3,4]],["重试或结束",[6]]],"route":"路径和资源满足后提交 WR，CQE 或 fence 提供结算证据。业务结果、执行事实与资源安全分别判定，释放旧资源后再处理重试。","gap":"已有选路拒绝、推迟、超时及低频结算。需补未提交到期、任务到 token 的映射，以及最终是否真的安排重试。","test":"分别制造池等待超时、明确未接收和接收未知的写。第一种无 post，第三种即使资源已安全也不得据此自动重放。","next":"poll"},
+  "pool": {"stages":[["借用和短缺",[0,1,5]],["正常归还",[2]],["异常归还",[3,4]]],"route":"按池键选择空闲成员并绑定本次尝试，拿到信用后发包。正常归还通过检查后可复用；错误成员走退休，泄漏单独隔离。","gap":"已有逐次借还明细、重复归还和泄漏。缺少默认低开销的短缺区间和恢复摘要。","test":"占满池再释放一个成员。连续 miss 只产生受控摘要，首次重新借出结束该次短缺；旧代归还不得增加新代空闲数。","next":"retire"},
+  "retire": {"stages":[["停止复用与登记",[0,8]],["异步排空",[1,2,9]],["原生删除分支",[3,10,4]],["并行补池",[11,5,6,7,12]]],"route":"错误成员先退出可借集合。异步路径等待修改、marker、软件队列、责任收敛及 finish，再允许删除。补池按可服务缺口和预算独立推进。","gap":"已有退休、隔离、删除和创建记录。需补阶段等待、允许删除、删除结果未知、阻止补池原因和真正补齐时刻。","test":"延迟 marker，再分别返回 retained、unknown 与 consumed。应区分重试、隔离保留预算和释放；成员创建后还要核对实际可服务数。","next":"pool"},
+  "poll": {"stages":[["轮询与超时",[0,3,1]],["调度与执行",[5,4]],["失败或证明",[2,6]],["停机与交接",[7,8]]],"route":"本版共用 Poll 循环。业务超时扫描提交控制任务；没有执行器时可内联执行。停机先完成业务 fence，再交接探测责任并停止轮询。","gap":"已有轮询总量与 fence 失败，缺少扫描等锁、持锁者、排空证明及停机分阶段结果。","test":"让一个 fence 变慢并持续提交健康请求。应能对齐持锁和轮询间隔，解除阻塞后核对结算；停机未证实的探测记录应单列。","next":"send"}
+};
+const statusText=p=>p.enhance?'建议增强':p.suggest?'建议新增':'现有日志';
+const tone=p=>p.enhance?'extend':p.suggest?'idea':'now';
+for(const f of flows){
+ f.pts.push(...additions[f.id]);
+ f.plan=plans[f.id];
+ f.order=f.plan.stages.flatMap(s=>s[1]);
+}
+const pts=flows.flatMap(f=>f.order.map(i=>({p:f.pts[i],i,f}))), pending=pts.filter(r=>r.p.suggest).length, enhanced=pts.filter(r=>r.p.enhance).length;
+const jump=(key,txt,c='')=>'<a href="#'+key+'" class="'+c+'">'+esc(txt)+'</a>';
+const flowBy=id=>flows.find(f=>f.id===id);
+const pin=(f,k)=>jump(f.id+'/'+k,f.pts[k].title,'tag '+tone(f.pts[k]));
+function diagram(f){
+ const {route,gap,test,next,stages}=f.plan;
+ const proof=f.id==='put'?'<div class="pathtext">'+anchor(ref('ms',10235,10267),'HA 入队检查')+' → '+anchor(ref('ms',10276,10288),'本地标记完成')+'　·　'+anchor(ref('ms',17960,17974),'Writer 返回序号')+'　·　'+anchor(ref('ms',10376,10392),'非 SubMaster HA 分支')+'</div>':'';
+ return `<div class="blueprint card">
+ <div class="pathtext"><b>流程与分支</b>${route}</div>${proof}
+ <div class="pathgrid" style="--stages:${stages.length}">${stages.map(([stage,keys],i)=>`<div><h3><small>${seq(i)}</small>${stage}</h3><div class="pins">${keys.map(k=>pin(f,k)).join('')}</div></div>`).join('')}</div>
+ <div class="review cols"><div><b>现状与缺口</b>${gap}</div><div><b>建议验收</b>${test}</div></div>
+ <div class="goto"><span>点击上方打点查看源码与样例，分支按条件发生。</span><span>关联流程　${jump(next+'/all',flowBy(next).name+' ↗')}</span></div></div>`
+}
+function overview(){
+ const lines=[
+ ['SubMaster','所有权与服务恢复',['watchdog','cvm','handoff','replay','move','lease'],'原主失联后先核对注册，再跟踪接管、回放和 Ready。计划迁移与 Store 隔离是独立分支。'],
+ ['数据写入','请求与异步持久化',['put','oplog','replay'],'本地入队、客户端成功、后端确认和备份追平分别取证。'],
+ ['URMA','链路与传输可靠性',['peer','health','send','pool','poll','retire'],'按任务找到具体 WR。业务结算、硬件排空和池容量恢复分别判断。']
+ ];
+ return `<div class="designnav">${jump('coverage','缺口清单 ↓')}${jump('policy','采集与限频 ↓')}${jump('levels','级别与接口 ↓')}${jump('incidents','按现象定位 ↓')}</div>
+ <div class="guidepath card">${lines.map(([label,title,ids,desc])=>`<div class="track"><div><small>${label}</small><h3>${title}</h3></div><div><div class="pins">${ids.map(id=>jump(id+'/all',flowBy(id).name)).join('')}</div><p>${desc}</p></div></div>`).join('')}</div>
+ <div class="top"><h2>怎样串起一次故障</h2><span class="hint">设计示例 · 点击事件看打点</span></div>
+ <div class="cols cases"><div class="card"><h3>写入成功，接管后却查不到</h3><p>用 trace_id=7102 找到 ${jump('put/8','本地序号 8102')}，再按生产者和注册版本查 ${jump('oplog/7','本地批次 53')}，核对分区 37 的 ${jump('oplog/5','提交批次 124')} 和 ${jump('replay/8','备份进度')}。</p><p>HA 入队失败会返回错误。若已成功入队但未确认提交，先查 Writer。若已提交且备份仅到 120，优先查回放。没采到记录时，结论应保留为未知。</p></div>
+ <div class="card"><h3>单个超时，健康请求也变慢</h3><p>从 ${jump('send/5','任务 1001 的 token 812')} 找到 ${jump('poll/4','fence 持锁 41.8 ms')}，对齐同进程的 ${jump('poll/1','扫描等锁 42 ms')} 和 Poll 间隔，再检查其他 JFC 是否同时停顿。</p><p>若两段时间没有重叠，继续查 ${jump('pool/1','成员借用')} 与 ${jump('health/4','恢复门禁')}。仅凭两条耗时接近不能证明锁竞争。</p></div></div>
+ <div class="top target" id="coverage"><h2>缺口清单</h2><span class="hint">绿色为现有打点，橙色与紫色均待实现</span></div>
+ <div class="card backlog">${flows.map(f=>`<div>${jump(f.id+'/all',f.name)}<div class="pins">${f.order.filter(k=>f.pts[k].suggest).map(k=>pin(f,k)).join('')}</div></div>`).join('')}</div>
+ <div class="top target" id="policy"><h2>采集与限频设计</h2><span class="hint">建议初值 · 需要压测校准</span></div>
+ <div class="card policy">
+ <div><b>关联上下文</b><p>统一记录 event、节点或进程代际、阶段、结果与时间。请求入口保存 trace_id 和采样决定，跨 RPC、任务队列和回调显式传递。批次只为被采样的条目保留本地序号映射。跨节点按版本、身份与序号关联，进程内耗时用单调时钟。</p></div>
+ <div><b>正常路径</b><p>低频状态切换记一次 INFO。高频成功初始按请求采样 0.1%，其余只累计计数和分桶耗时；每 60 秒按模块汇总有变化的计数、P99、最大值及被抑制条数。空轮询、单条 CQE、每次续租不逐条输出。</p></div>
+ <div><b>异常与恢复</b><p>按事件、资源代际和原因记录首次异常。重复时每 30 秒合并一次，恢复时输出持续时间、次数和最终状态。慢阶段优先沿用业务超时预算，无预算时按压测基线设门槛。全进程按模块限制普通诊断输出，例如每秒 20 条、突发 40 条；终态错误另留额度。</p></div>
+ <div><b>实现约束</b><p>锁内只保存必要标量，锁外决定输出和格式化。按线程分片计数，限制去重表容量和生命周期，溢出按原因聚合。禁止为诊断增加 RPC、轮询 JFC 或同步刷盘。只保留脱敏对象标识，不写载荷、密钥或准入令牌。WR token 仅指内部完成编号。</p></div>
+ <div><b>验收方法</b><p>固定负载对照关闭、默认和定向诊断三组，比较吞吐、P99、CPU 与日志字节率。单一故障持续 90 秒，检查首次、周期摘要和恢复各自的次数；再注入多分区故障与队列溢出，核对丢弃量及抑制量。建议默认模式吞吐下降不超过 1%，P99 增幅不超过 3%，此处没有实测结论。</p></div></div>
+ <details><summary>建议代码如何落地</summary><p>示例里的 d 表示建议采集的字段快照，emit 表示通过状态变化、采样或限频检查。它们均为伪代码。增强项需要在原日志补字段或替换输出，避免双打。原有日志依其当前开关和频率展示。</p><pre>${htmlCode('auto d = capture_under_existing_lock();  // 只复制标量，随后释放锁\nconst bool emit = d.transition || d.first_error || d.summary_due || d.sampled;\nif (emit && budget.allow(d.module, d.severity)) {\n    LOG(INFO) << "event=stage_summary stage=" << d.stage\n              << " count=" << d.count << " suppressed=" << d.suppressed;\n}')}</pre><p>先补请求与批次映射、Ready 身份、超时与资源责任，再补周期摘要和性能分段。上线时保留原日志搜索关键字，验证样例能跨线程关联后再收紧采样。</p></details>`
+}
+const shortcuts=[['handoff',3,'分区接管一直未完成','partition_handoff_overdue'],['oplog',0,'内存有余量，写入却被拒','WAITING_SLOTS_FULL'],['lease',2,'Store 重启后副本不可用','Store segment … isolated'],['health',4,'探测成功，路径仍不可用','RECOVERING'],['retire',1,'Jetty 迟迟没有补齐','WAIT_MARKER'],['poll',1,'健康请求一起变慢','endpoint_drain_mutex_']];
+const apis=[
+['LOG(severity)','直接交给 glog。状态切换、低频异常优先用它。','LOG(WARNING) << "event=cvm_etcd_health …";'],
+['LOG_EVERY_N(level, N)','同一调用点首次及随后每隔 N 次命中时输出。不同分区共享计数，不能限制每秒总量。','LOG_EVERY_N(WARNING, 100) << "event=partition_install_failed …";'],
+['LOG_FIRST_N(level, N)','同一调用点只打印前 N 次。适合一次性配置提示，不适合需要监测恢复的故障。','LOG_FIRST_N(WARNING, 1) << "…";'],
+['PLOG(level)','系统调用失败时附带 errno 的解释。应紧跟失败点，避免后续调用改写 errno。','PLOG(ERROR) << "Failed to install SIGINT/SIGTERM handlers, …";'],
+['CHECK / DCHECK','断言内部不变量。CHECK 失败会终止进程，DCHECK 在发布构建中可能关闭。不可用于正常的业务拒绝。','CHECK(owner_session);'],
+['VLOG(n)','启用对应详细度时走 INFO，用于恢复来源、创建细节等。普通 VLOG 不受 MC 高频采样控制。','VLOG(1) << "event=partition_replay_baseline …";'],
+['MC_LOG(severity)','异步入队，携带当前 Trace ID。本身不做高频采样，FATAL 直接走终止路径。','MC_LOG(INFO) << "PutEnd host=" << host;'],
+['MC_LOG_SAMPLED(level)','先根据 Trace ID 采样并判断等级，再构造消息。适合正常请求和高频统计。','MC_LOG_SAMPLED(INFO) << "ub_poller_stats poller=" << i;'],
+['MC_VLOG(n)','同时检查详细度、采样和 INFO 门槛。只用于允许缺样的细节。','MC_VLOG(1) << "…";'],
+['ScopedTraceId / ShouldSampleHiFreqLog','作用域内设置关联 ID。需要对整组字段或耗时采集做同一选择时，只采样一次。','ScopedTraceId scope(id);\nif (ShouldSampleHiFreqLog(id)) { MC_LOG(INFO) << "…"; }'],
+['Python logging','守护进程独立使用标准 logging，默认 INFO。report 对相同故障和确认状态做 30 秒节流。','LOG.warning("fault=%s confirmed=%s mode=%s", fault, confirmed, mode)']
+];
+const quick=()=>shortcuts.map(([id,i,t,v])=>'<button data-go="'+id+'/'+i+'"><b>'+t+icon('next',16)+'</b><span>'+v+'</span></button>').join('');
+function home(){return `<div class="hero"><div class="eyebrow">DFX DESIGN &nbsp; / &nbsp; reliable_dev</div><h1>SubMaster 与 URMA 全流程日志设计</h1><p>覆盖 ${flows.length} 条流程，从入口、正常完成到失败、重试和恢复。基线为 d7267916f，日志样例均为模拟值。增强和新增项仅为设计，当前版本不会打印对应样例。</p><div class="pins" style="margin-top:13px">${tag("现有日志 "+(pts.length-pending),"now")}${tag("建议增强 "+enhanced,"extend")}${tag("建议新增 "+(pending-enhanced),"idea")}</div></div>
+${overview()}
+<div class="top target" id="levels"><h2>日志级别与现有接口</h2></div><div class="levels">${[['INFO','正常进展与关键状态变化','#2452b4'],['WARNING','异常、等待与可重试失败','#ad650c'],['ERROR','操作失败或安全条件未满足','#bc3545'],['FATAL','输出后终止进程','#792642']].map(([n,d,c],i)=>`<div style="--c:${c}"><span>0${i}</span><b>${n}</b><p>${d}</p></div>`).join('')}</div>
+<p class="hint">数字表示 glog 严重级别。minloglevel 是最低输出门槛。VLOG(1/2) 控制详细度，和 WARNING、ERROR 的数字含义不同。</p>
+<h2 class="top jumpTitle target" id="incidents">从现场问题开始</h2><div class="quick">${quick()}</div>
+<div class="top" id="home/api"><h2>常用接口速查</h2><span class="hint">示意写法 · 下方流程附真实源码</span></div>
+<div class="api"><div class="apirow"><div>接口</div><div>代码示例</div><div>使用场景与限制</div></div>${apis.map(([k,d,code],i)=>`<div class="apirow" id="api-${i}"><b>${k}</b><code>${esc(code)}</code><div>${d}</div></div>`).join('')}</div>
+<div class="top"><h2>为什么没看到预期日志？</h2></div>
+<div class="tip"><b>先排查级别、采样、限频和丢弃。</b> 本版 MC_HIFREQ_LOG_SAMPLE_RATE 的实现默认值为 1.0，头文件注释仍写 0.1。设为 0 会关闭受采样控制的输出，普通 LOG、VLOG 和未额外采样的 MC_LOG 仍按各自条件执行。</div>
+<details open><summary>频率控制与异步队列</summary><p>采样率首次读取后缓存。非零 Trace ID 按 ID 稳定采样，零值退回线程局部随机选择。跨线程需显式传递 ID。不要对同一条链重复做独立随机采样。</p><p>MC_LOG 关闭 INFO 时，流参数仍可能求值。昂贵操作应放进 ShouldLog 和采样判断之后。异步队列满时可覆盖旧记录，检索 <code>async log ring overran</code>，同时检查 MC_LOG_QUEUE_SIZE、MC_LOG_WORKERS 和 MC_LOG_FLUSH_SECS。事件时间以实际采集点为准。</p><p>正常运行建议只留关键转移和低频汇总。重复错误保留首条、影响范围和恢复时长。流程内的建议代码只展示字段，调用方还需在锁外实现去重和时间预算。</p></details>
+<details><summary>代码依据与阅读约定</summary><p>基线为 reliable_dev 的 d7267916f。此版使用 ProbeLinkManager、JettyDrainController 和共享 Poll 循环。ubfault_dev 分支的 ub-reliability 设备与 MC_UB_RM_FAULT_DIAG 开关不适用于这里。</p><p>绿色表示现有日志，橙色表示建议增强，紫色表示建议新增。选取常用接口和有定位价值的分支，未穷举全仓宏。日志值均为模拟，省略时间、线程和文件前缀，省略号代表截短。现场导出前请脱敏 Key、租户、地址及设备标识。</p><p>${anchor(ref('l',68,87),'Mooncake 日志宏')}　${anchor(ref('lc',42,52),'采样默认值')}　${anchor(ref('lc',342,384),'等级与异步提交')}　${anchor(ref('wd',847,849),'Watchdog 日志')}</p></details>
+<div class="foot"><span>页面可离线使用 · 源码链接指向分析提交</span><a href="#cvm/all">开始查看 SubMaster HA ${icon('next')}</a></div>`}
+
+const htmlCode=src=>esc(src).replace(/&quot;.*?&quot;|\b(?:MC_LOG_SAMPLED|MC_LOG|LOG_EVERY_N|LOG|VLOG|WARNING|ERROR|INFO|if|return)\b/g,m=>m.startsWith('&')?'<i>'+m+'</i>':'<b>'+m+'</b>');
+const sample=s=>esc(s).replace(/([a-zA-Z_]+)=/g,'<em>$1</em>=');
+const copyBtn=()=>'<button class="copy">'+icon('copy',13)+'复制</button>';
+function point(p,i,f,key){
+ const file=files[p.src], start=p.lo, end=p.hi, hint=statusText(p), snippet=p.suggest||p.code;
+ return `<article class="card point" id="${f.id}/${key}">
+ <div class="pad"><div class="row"><span class="num">${seq(i)}</span><h2>${p.title}</h2>${severity(p)}${tag(hint,tone(p))}${tag(p.rate)}</div>
+ <p class="pos">${p.pos}</p>
+ <div class="source">${icon('link',14)}${anchor(ref(p.src,start,end),file.split('/').at(-1)+' · L'+start+(start==end?'':'–'+end))}<span> · </span><a href="../../${file}#L${start}" title="${file}" target="_blank" rel="noopener">工作区文件</a></div></div>
+ <div class="term"><div class="linehead"><span>${p.suggest?'预期输出 · 尚未实现':'输出示例 · 模拟值'}</span>${copyBtn()}</div><pre>${sample(p.log)}</pre></div>
+ <div class="pad cols explain"><div><h3>能定位什么</h3>${p.value}</div><div><h3>如何避免误判</h3>${p.note}</div></div>
+ <div class="srcblock"><div class="linehead"><span>${p.suggest?'建议伪代码 · 锁外输出，按上方频率触发':'当前代码 · '+(file.endsWith('.py')?'Python':'C++')}</span>${copyBtn()}</div><pre>${htmlCode(snippet)}</pre>
+ ${p.suggest?'<details><summary>查看建议打点处的现有代码</summary><pre>'+htmlCode(p.code)+'</pre></details>':''}</div></article>`
+}
+function intro(f){return `<div class="hero"><div class="eyebrow">${f.area} &nbsp; / &nbsp; ${seq(flows.indexOf(f))}</div><h1>${f.name}</h1><p>${f.lead}</p></div>`}
+function section(f){
+ const links=f.order.map((key,i)=>{const p=f.pts[key];return `<a class="step${p.enhance?' enhanced':p.suggest?' proposed':''}" href="#${f.id}/${key}"><small>${seq(i)}</small>${p.title}</a>`}).join('');
+ return `<section class="flow" id="${f.id}/all">
+ ${intro(f)}
+ ${diagram(f)}
+ <div class="tools"><div class="keys">建议关联字段　${f.keys}</div>
+ <div class="legend"><span><i></i>现有日志</span><span><i class="amber"></i>建议增强</span><span><i class="purple"></i>建议新增</span></div></div>
+ <nav class="steps" aria-label="${f.name}打点">${links}</nav>
+ ${f.order.map((key,i)=>point(f.pts[key],i,f,key)).join('')}
+ </section>`;
+}
+function renderGuide(){
+ let last='';
+ nav.innerHTML='<button data-go="home">'+icon('list',18)+'设计总览与接口</button>'+flows.map((f,j)=>{
+  const group=f.area===last?'':'<h3>'+f.area+'<b>'+flows.filter(v=>v.area===f.area).length+'</b></h3>';
+  last=f.area;
+  return group+'<button data-go="'+f.id+'/all"><span>'+seq(j)+'</span>'+f.name+'</button>';
+ }).join('');
+ view.innerHTML='<section id="home">'+home()+'</section>'+flows.map(section).join('')+
+ '<div class="foot"><span>分析基线 d7267916f · 日志样例均为模拟值</span><a href="#home">回到顶部 ↑</a></div>';
+}
+renderGuide();
+const sections=[...view.querySelectorAll('section')].map((el,i)=>({
+ el, f:flows[i-1], button:nav.querySelectorAll('button')[i],
+ cards:[...el.querySelectorAll('.point')], links:[...el.querySelectorAll('.step')]
+}));
+const bar=$('.bar'),progress=$('#progress');
+let currentSection, currentStep, frame;
+function lastAbove(items,top){
+ let lo=0,hi=items.length;
+ while(lo<hi){
+  const mid=(lo+hi)>>1;
+  if((items[mid].el||items[mid]).getBoundingClientRect().top<=top)lo=mid+1;
+  else hi=mid;
+ }
+ return Math.max(0,lo-1);
+}
+function keepVisible(box,item,horizontal){
+ const a=box.getBoundingClientRect(),b=item.getBoundingClientRect();
+ if(horizontal){
+  if(b.left<a.left||b.right>a.right)box.scrollLeft+=b.left-a.left-(a.width-b.width)/2;
+ }else if(b.top<a.top||b.bottom>a.bottom){
+  box.scrollTop+=b.top-a.top-(a.height-b.height)/2;
+ }
+}
+function syncPosition(){
+ frame=0;
+ const limit=document.documentElement.scrollHeight-innerHeight;
+ const atEnd=scrollY>=limit-2;
+ const y=bar.offsetHeight+Math.min(110,innerHeight*.16);
+ const active=sections[atEnd?sections.length-1:lastAbove(sections,y)];
+ const {f,button,cards,links}=active;
+ const step=links[atEnd?links.length-1:lastAbove(cards,y+64)];
+ if(currentSection!==active){
+  if(currentSection){
+   currentSection.button.classList.remove('cur');
+   currentSection.button.removeAttribute('aria-current');
+  }
+  button.classList.add('cur');
+  button.setAttribute('aria-current','location');
+  keepVisible(nav,button,false);
+  $('#crumb').innerHTML=(f?f.area:'使用指南')+'<i>/</i><b>'+(f?f.name:'设计总览与接口')+'</b>';
+  currentSection=active;
+ }
+ if(currentStep!==step){
+  currentStep?.removeAttribute('aria-current');
+  if(step){
+   step.setAttribute('aria-current','step');
+   keepVisible(step.parentElement,step,true);
+  }
+  currentStep=step;
+ }
+ progress.style.transform='scaleX('+(limit>0?Math.min(1,Math.max(0,scrollY/limit)):0)+')';
+}
+function updatePosition(){
+ if(!frame)frame=requestAnimationFrame(syncPosition);
+}
+function go(id){
+ document.body.classList.remove('opened');
+ if($('#finder').open)$('#finder').close();
+ if(location.hash==='#'+id)document.getElementById(id)?.scrollIntoView();
+ else location.hash=id;
+}
+window.addEventListener('scroll',updatePosition,{passive:true});
+window.addEventListener('resize',updatePosition);
+new ResizeObserver(updatePosition).observe(view);
+window.addEventListener('load',()=>{
+ if(!scrollY && location.hash)document.getElementById(location.hash.slice(1))?.scrollIntoView();
+ updatePosition();
+});
+updatePosition();
+function showSearch(){
+ document.body.classList.remove('opened');$('#query').value='';results();$('#finder').showModal();$('#query').focus();
+}
+function results(){
+ let term=$('#query').value.trim().toLowerCase(),terms=term.split(/\s+/),hits=[];
+ if(!term){$('#results').innerHTML='<p>按现象跳转</p><div class="quick">'+quick()+'</div><p>还可以输入文件名、日志原文、错误码或建议字段。</p>';return}
+ for(const [k,d,code] of apis){let txt=(k+d+code).toLowerCase();if(terms.every(t=>txt.includes(t)))hits.push({key:'api-'+apis.findIndex(a=>a[0]===k),title:k,line:d,badge:tag('接口')})}
+ for(const {p,i,f} of pts){let s=[f.name,f.area,f.lead,f.keys,files[p.src],statusText(p),...Object.values(p)].join(' ').toLowerCase();
+ if(terms.every(t=>s.includes(t)))hits.push({key:f.id+'/'+i,title:f.name+' / '+p.title,line:p.log,badge:tag(statusText(p),tone(p))+severity(p)})}
+ for(const f of flows){const s=[f.name,f.plan.route,f.plan.gap,f.plan.test,'验收'].join(' ').toLowerCase();if(terms.every(t=>s.includes(t)))hits.push({key:f.id+'/all',title:f.name+' / 流程与验收',line:f.plan.test,badge:tag('流程设计')})}
+ $('#results').innerHTML='<p>'+(hits.length?'找到 '+hits.length+' 项，按 Enter 进入首项':'没有匹配项，试试“超时”“回放”或“Jetty”')+'</p>'+hits.map(h=>`<button class="hit" data-go="${h.key}">${h.badge}<b>${esc(h.title)}</b><code>${esc(h.line)}</code></button>`).join('');
+}
+$('#query').oninput=results;
+$('#query').onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)$('#results [data-go]')?.click()};
+$('#menu').innerHTML=icon('menu',21);$('#find').insertAdjacentHTML('afterbegin',icon('search'));$('#print').insertAdjacentHTML('afterbegin',icon('paper'));
+$('#menu').onclick=()=>document.body.classList.toggle('opened');$('#shade').onclick=()=>document.body.classList.remove('opened');
+$('#find').onclick=showSearch;$('#close').onclick=()=>$('#finder').close();
+$('#finder').onclick=e=>{if(e.target===$('#finder'))$('#finder').close()};
+document.addEventListener('keydown',e=>{if(e.key==='Escape')document.body.classList.remove('opened');if($('#finder').open||e.isComposing)return;if(e.key==='/'||((e.ctrlKey||e.metaKey)&&e.key==='k')){e.preventDefault();showSearch()}});
+let hideMsg;
+document.addEventListener('click',async e=>{
+ let b=e.target.closest('button');if(!b)return;if(b.dataset.go){go(b.dataset.go);return}
+ if(b.classList.contains('copy')){
+ let val=b.parentElement.nextElementSibling.textContent, ok=false;
+ try{await navigator.clipboard.writeText(val);ok=true}catch{let a=document.createElement('textarea');a.value=val;a.style='position:fixed;left:-9999px';document.body.append(a);a.select();try{ok=document.execCommand('copy')}catch{}a.remove()}
+ let msg=$('#msg');msg.textContent=ok?'已复制':'请选中文本手动复制';msg.style.display='block';clearTimeout(hideMsg);hideMsg=setTimeout(()=>msg.style.display='none',1800)
+ }
+});
+let printClosed=[];
+window.addEventListener('beforeprint',()=>{
+ printClosed=[...view.querySelectorAll('details:not([open])')];
+ printClosed.forEach(d=>d.open=true);
+});
+window.addEventListener('afterprint',()=>{
+ printClosed.forEach(d=>d.open=false);
+ printClosed=[];
+ updatePosition();
+});
+$('#print').onclick=()=>window.print();
+</script>
+</body>
+</html>

@@ -283,6 +283,12 @@ DeviceCapabilities convertCapabilities(const urma_device_attr_t& attr) {
     result.max_write_size = attr.dev_cap.max_write_size;
     result.feature_flags = attr.dev_cap.feature.value;
     result.transport_modes = attr.dev_cap.trans_mode;
+    result.max_recv_sge = attr.dev_cap.max_jfr_sge;
+    result.rm_tp_cap = attr.dev_cap.rm_tp_cap.value;
+    static_assert(URMA_MAX_PRIORITY_CNT == 16);
+    for (size_t i = 0; i < result.priority_tp_type_masks.size(); ++i)
+        result.priority_tp_type_masks[i] =
+            attr.dev_cap.priority_info[i].tp_type.value;
     return result;
 }
 
@@ -1917,6 +1923,16 @@ class RealUrmaAdapter final : public UrmaAdapter {
 #endif  // defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
 
 }  // namespace
+
+#if defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
+std::shared_ptr<urma_context_t> borrowRmContext(const ContextPtr& ctx) {
+    auto real = std::dynamic_pointer_cast<RealContext>(ctx);
+    if (!real || real->isBondingDevice() ||
+        real->transportMode() != TransportMode::kRm)
+        return {};
+    return std::shared_ptr<urma_context_t>(ctx, real->native());
+}
+#endif
 
 std::shared_ptr<UrmaAdapter> createDefaultUrmaAdapter() {
 #if defined(TENT_UB_MOCK_ADAPTER) && TENT_UB_MOCK_ADAPTER

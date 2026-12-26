@@ -204,7 +204,11 @@ Status UbEndpoint::prepare() {
     jetties_.reserve(jetty_count_);
     jfc_indices_.reserve(jetty_count_);
     for (uint32_t index = 0; index < jetty_count_; ++index) {
-        const size_t jfc_index = index % context_->jfcs().size();
+        // Unpooled RM rotates across the context's JFCs even when each
+        // endpoint owns one Jetty. A RESET Jetty is never posted again.
+        const size_t jfc_index = jetty_options_.rotate_jfc
+                                     ? context_->nextJfcIndex()
+                                     : index % context_->jfcs().size();
         auto jfc = context_->jfc(jfc_index);
         if (!jfc || !jfc->valid()) {
             return failLocked(Status::InvalidArgument(
@@ -247,8 +251,45 @@ Status UbEndpoint::prepare() {
 Status UbEndpoint::bind(const UbBootstrapDesc& peer) {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     const State current = state_.load(std::memory_order_relaxed);
+    if (!peer.rm_paths.empty() &&
+        (peer.rm_paths.size() != jetties_.size() ||
+         std::any_of(peer.rm_paths.begin(), peer.rm_paths.end(),
+                     [](const auto& paths) { return paths.empty(); })))
+        return Status::InvalidArgument("Incomplete UB RM path response");
+    auto remoteInfo = [&](size_t i) {
+        RemoteJettyInfo remote;
+        remote.eid = peer.local_eid;
+        remote.id = peer.jetty_ids[i];
+        remote.uasid = peer.jetty_uasids[i];
+        remote.transport_mode = context_->transportMode();
+        remote.context = peer.jetty_contexts[i];
+        if (!peer.rm_paths.empty()) remote.rm_paths = peer.rm_paths[i];
+        if (i && remote.context == peer.jetty_contexts.front() &&
+            (peer.rm_paths.empty() || remote.rm_paths == peer.rm_paths.front()))
+            remote.same_target = jetties_.front();
+        return remote;
+    };
     if (current == State::kReady) {
-        if (samePeer(peer_, peer)) return Status::OK();
+        if (samePeer(peer_, peer) && peer.reply_msg.empty()) {
+            // The same generation can only gain ready physical paths.
+            // Never post through a withdrawn pair using a cached handle.
+            for (size_t i = 0; i < peer_.rm_paths.size(); ++i) {
+                if (peer.rm_paths.empty())
+                    return Status::InvalidArgument("Missing RM path response");
+                const auto& ready = peer.rm_paths[i];
+                for (const auto& path : peer_.rm_paths[i])
+                    if (std::find(ready.begin(), ready.end(), path) ==
+                        ready.end())
+                        return Status::InvalidArgument("RM path withdrawn");
+            }
+            for (size_t i = 0; i < jetties_.size(); ++i) {
+                auto status =
+                    adapter_->refreshJetty(jetties_[i], remoteInfo(i));
+                if (!status.ok()) return status;
+            }
+            peer_.rm_paths = peer.rm_paths;
+            return Status::OK();
+        }
         return Status::InvalidArgument(
             "UB endpoint is already bound to another peer generation" LOC_MARK);
     }
@@ -300,12 +341,7 @@ Status UbEndpoint::bind(const UbBootstrapDesc& peer) {
             return failLocked(Status::InvalidArgument(
                 "Peer UB bootstrap contains a zero Jetty ID" LOC_MARK));
         }
-        RemoteJettyInfo remote;
-        remote.eid = peer.local_eid;
-        remote.id = peer.jetty_ids[index];
-        remote.uasid = peer.jetty_uasids[index];
-        remote.transport_mode = context_->transportMode();
-        remote.context = peer.jetty_contexts[index];
+        auto remote = remoteInfo(index);
         if (remote.context.empty()) {
             return failLocked(Status::InvalidArgument(
                 "Peer UB bootstrap contains an empty rjetty context" LOC_MARK));
@@ -364,6 +400,10 @@ Status UbEndpoint::makeBootstrapDesc(const std::string& segment_name,
                 "URMA adapter returned an empty rjetty context" LOC_MARK);
         }
         output.jetty_contexts.push_back(std::move(jetty_context));
+        if (key_.remote_segment_id == LOCAL_SEGMENT_ID) {
+            auto paths = jetty->boundRmPaths();
+            if (!paths.empty()) output.rm_paths.push_back(std::move(paths));
+        }
     }
     output.endpoint_generation = generation_;
     output.segment_generation = segment_generation;
