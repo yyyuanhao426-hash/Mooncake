@@ -1314,6 +1314,12 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                       policy.initial_vsegment_count =
                                           config
                                               .vsegment_auto_plan_initial_count;
+                                      policy.spare_target =
+                                          config
+                                              .vsegment_auto_plan_spare_target;
+                                      policy.candidate_length_bytes =
+                                          config
+                                              .vsegment_auto_plan_candidate_length_bytes;
                                       wrapped_master_service
                                           ->SetVSegmentAutoPlanPolicy(policy);
                                   }
