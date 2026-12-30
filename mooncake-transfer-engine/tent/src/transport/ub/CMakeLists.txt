@@ -2,7 +2,13 @@ if(USE_UB)
   file(GLOB TENT_UB_SOURCES CONFIGURE_DEPENDS "*.cpp")
   add_library(tent_xport_ub STATIC ${TENT_UB_SOURCES})
   target_link_libraries(tent_xport_ub PUBLIC tent_common Urma::urma)
+  target_sources(tent_xport_ub PRIVATE ub-reliability/tent/install.cpp
+                                       ub-reliability/tent/selection.cpp)
+  if(URMA_LIBRARY OR BUILD_UNIT_TESTS)
+    add_subdirectory(ub-reliability)
+  endif()
   if(URMA_LIBRARY)
+    target_link_libraries(tent_xport_ub PRIVATE ub_reliability_tent)
     target_compile_definitions(tent_xport_ub PRIVATE TENT_HAS_REAL_URMA=1)
   endif()
   # Test-only loopback adapter. Its source lives under tests/ and is linked in

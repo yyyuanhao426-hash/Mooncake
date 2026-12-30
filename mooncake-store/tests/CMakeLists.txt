@@ -1,11 +1,15 @@
 set(MOONCAKE_STORE_TESTS_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_executable(store_diagnostics_test store_diagnostics_test.cpp)
-target_include_directories(store_diagnostics_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-target_link_libraries(store_diagnostics_test PRIVATE mooncake_common gtest gtest_main pthread)
+target_include_directories(store_diagnostics_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(store_diagnostics_test PRIVATE mooncake_common gtest
+                                                     gtest_main pthread)
 add_test(NAME store_diagnostics_test COMMAND store_diagnostics_test)
-set_tests_properties(store_diagnostics_test PROPERTIES
-  ENVIRONMENT "MC_HIFREQ_LOG_SAMPLE_RATE=1;MC_TRANSFER_TRACE_MIN_BYTES=1")
+set_tests_properties(
+  store_diagnostics_test
+  PROPERTIES ENVIRONMENT
+             "MC_HIFREQ_LOG_SAMPLE_RATE=1;MC_TRANSFER_TRACE_MIN_BYTES=1")
 
 function(add_store_test name)
   add_executable(${name} ${ARGN})
@@ -29,20 +33,82 @@ endfunction()
 add_executable(stress_bench_validation_test stress_bench_validation_test.cpp)
 target_include_directories(stress_bench_validation_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+# The Store headers reachable from this test (nof_gpu_direct_report.h ->
+# types.h) include Slab.h and ylt headers, so the dependencies that carry
+# those include paths must be linked even though no symbols are used.
+target_link_libraries(
+  stress_bench_validation_test PRIVATE cachelib_memory_allocator
+                                       yalantinglibs::yalantinglibs)
 add_test(NAME stress_bench_validation_test COMMAND stress_bench_validation_test)
-add_executable(ub_allocator_lifecycle_test
-               ub_allocator_lifecycle_test.cpp
-               ../../mooncake-transfer-engine/src/transport/kunpeng_transport/ub_allocator.cpp)
-target_include_directories(ub_allocator_lifecycle_test BEFORE PRIVATE
-                           ${CMAKE_CURRENT_SOURCE_DIR}/ub_allocator_stubs
-                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-transfer-engine/include)
+add_executable(
+  ub_allocator_lifecycle_test
+  ub_allocator_lifecycle_test.cpp
+  ../../mooncake-transfer-engine/src/transport/kunpeng_transport/ub_allocator.cpp
+)
+target_include_directories(
+  ub_allocator_lifecycle_test BEFORE
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ub_allocator_stubs
+          ${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-transfer-engine/include)
 target_compile_definitions(ub_allocator_lifecycle_test PRIVATE USE_CUDA)
 target_link_libraries(ub_allocator_lifecycle_test PRIVATE pthread)
 add_test(NAME ub_allocator_lifecycle_test COMMAND ub_allocator_lifecycle_test)
-add_test(NAME spdk_link_dependencies_test
-         COMMAND ${CMAKE_COMMAND}
-                 -DTEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/spdk_link_test
-                 -P ${CMAKE_CURRENT_SOURCE_DIR}/spdk_link_dependencies_test.cmake)
+# UB port watcher (design S1+S2): self-contained component test. Compiles the
+# two sources directly; no full store runtime / hardware needed (fake sysfs
+# tree + FakeXalarmClient).
+add_executable(
+  ub_port_watcher_test ub_port_watcher_test.cpp ../src/ub/ub_port_watcher.cpp
+  ../src/ub/ub_xalarm_client.cpp)
+target_include_directories(ub_port_watcher_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ub_port_watcher_test PRIVATE glog::glog gtest gtest_main
+                                                   pthread)
+if(STORE_XALARM_FOUND)
+  target_compile_definitions(ub_port_watcher_test PRIVATE MC_STORE_HAVE_XALARM)
+  target_include_directories(ub_port_watcher_test PRIVATE ${XALARM_INCLUDE_DIR})
+  target_link_libraries(ub_port_watcher_test PRIVATE ${XALARM_LIBRARY})
+endif()
+add_test(NAME ub_port_watcher_test COMMAND ub_port_watcher_test)
+# Store UB health report (store-ub-health-isolation-design.md §3.2/§4.2): pure
+# codec + leader truth table. Self-contained; no etcd / master / clock.
+add_executable(store_ub_health_test store_ub_health_test.cpp
+                                    ../src/cvm/store_ub_health.cpp)
+target_include_directories(store_ub_health_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+# cvm_keys.h -> cvm_types.h -> types.h pulls the cachelib / ylt headers.
+target_link_libraries(
+  store_ub_health_test PRIVATE cachelib_memory_allocator
+                               yalantinglibs::yalantinglibs JsonCpp::JsonCpp
+                               glog::glog gtest gtest_main pthread)
+add_test(NAME store_ub_health_test COMMAND store_ub_health_test)
+# UB health reporter (§3): injected port table and etcd sink, so the payload,
+# the generation counter and the failure behavior need no etcd / UB hardware.
+add_executable(
+  ub_health_reporter_test
+  ub_health_reporter_test.cpp
+  ../src/ub/ub_health_reporter.cpp
+  ../src/ub/ub_port_watcher.cpp
+  ../src/ub/ub_xalarm_client.cpp
+  ../src/cvm/store_ub_health.cpp)
+target_include_directories(
+  ub_health_reporter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src
+                                  ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(
+  ub_health_reporter_test PRIVATE cachelib_memory_allocator
+                                 yalantinglibs::yalantinglibs JsonCpp::JsonCpp
+                                 glog::glog gtest gtest_main pthread)
+if(STORE_XALARM_FOUND)
+  target_compile_definitions(ub_health_reporter_test PRIVATE MC_STORE_HAVE_XALARM)
+  target_include_directories(ub_health_reporter_test
+                             PRIVATE ${XALARM_INCLUDE_DIR})
+  target_link_libraries(ub_health_reporter_test PRIVATE ${XALARM_LIBRARY})
+endif()
+add_test(NAME ub_health_reporter_test COMMAND ub_health_reporter_test)
+add_test(
+  NAME spdk_link_dependencies_test
+  COMMAND
+    ${CMAKE_COMMAND}
+    -DTEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/spdk_link_test -P
+    ${CMAKE_CURRENT_SOURCE_DIR}/spdk_link_dependencies_test.cmake)
 
 function(add_ha_test name)
   add_executable(${name} ${ARGN})
@@ -66,6 +132,7 @@ endfunction()
 add_store_test(buffer_allocator_test buffer_allocator_test.cpp)
 add_store_test(breakdown_format_test breakdown_format_test.cpp)
 add_store_test(vsegment_test vsegment_test.cpp)
+add_store_test(vsegment_pure_helpers_test vsegment_pure_helpers_test.cpp)
 add_store_test(vsegment_reconcile_pending_test
                vsegment_reconcile_pending_test.cpp)
 add_store_test(weight_management_contract_test
@@ -132,6 +199,13 @@ endif()
 add_subdirectory(master_service)
 
 add_store_test(master_service_test master_service_test.cpp)
+# Store / client fault handling of an in-process MasterService (reported
+# endpoints, offboarding, liveness recovery) on the existing fixture and test
+# peer. Needs a reachable etcd (MOONCAKE_TEST_ETCD_ENDPOINTS, default
+# 127.0.0.1:2379) and skips without one. See the SubMaster HA chapter 9
+# test design (U track).
+add_store_test(store_fault_service_test store_fault_service_test.cpp)
+set_tests_properties(store_fault_service_test PROPERTIES TIMEOUT 300)
 add_store_test(master_service_restore_lifecycle_test
                master_service_restore_lifecycle_test.cpp)
 add_store_test(master_service_probe_policy_test
@@ -311,8 +385,22 @@ add_store_test(tenant_quota_test tenant_quota_test.cpp)
 add_store_test(tenant_quota_manager_test tenant_quota_manager_test.cpp)
 add_store_test(tenant_quota_policy_test tenant_quota_policy_test.cpp)
 add_store_test(tenant_id_test tenant_id_test.cpp)
-add_store_test(slot_hash_test slot_hash_test.cpp)
+add_store_test(partition_hash_test partition_hash_test.cpp)
 add_store_test(partition_router_test partition_router_test.cpp)
+add_store_test(cvm_ha_policy_test cvm_ha_policy_test.cpp)
+add_store_test(cvm_ha_policy_planner_test cvm_ha_policy_planner_test.cpp)
+add_store_test(cvm_partition_logic_test cvm_partition_logic_test.cpp)
+add_store_test(cvm_partition_handoff_test cvm_partition_handoff_test.cpp)
+add_store_test(cvm_partition_handoff_edge_test
+               cvm_partition_handoff_edge_test.cpp)
+add_store_test(cvm_etcd_view_store_codec_test cvm_etcd_view_store_codec_test.cpp)
+add_store_test(cvm_types_layout_test cvm_types_layout_test.cpp)
+add_store_test(cvm_ha_policy_takeover_test cvm_ha_policy_takeover_test.cpp)
+add_store_test(cvm_route_codec_edge_test cvm_route_codec_edge_test.cpp)
+add_store_test(partition_snapshot_rpc_service_test
+               partition_snapshot_rpc_service_test.cpp)
+add_ha_test(cvm_partition_assignments_view_test
+            cvm_partition_assignments_view_test.cpp)
 add_store_test(object_part_test object_part_test.cpp)
 add_store_test(object_route_test object_route_test.cpp)
 add_store_test(heap_optional_test heap_optional_test.cpp)
@@ -467,15 +555,23 @@ add_ha_test(batch_oplog_snapshot_types_test
             ha/snapshot/batch_oplog/metadata_test.cpp)
 add_ha_test(batch_oplog_snapshot_codec_test
             ha/snapshot/batch_oplog/codec_test.cpp)
+add_ha_test(batch_oplog_snapshot_writer_edge_test
+             ha/snapshot/batch_oplog/writer_edge_test.cpp)
 add_ha_test(batch_oplog_snapshot_writer_test
             ha/snapshot/batch_oplog/writer_test.cpp)
+add_ha_test(batch_oplog_snapshot_provider_edge_test
+             ha/snapshot/batch_oplog/provider_edge_test.cpp)
 add_ha_test(batch_oplog_snapshot_provider_test
             ha/snapshot/batch_oplog/provider_test.cpp)
+add_ha_test(batch_oplog_snapshot_publisher_edge_test
+             ha/snapshot/batch_oplog/publisher_edge_test.cpp)
 add_ha_test(batch_oplog_snapshot_publisher_test
             ha/snapshot/batch_oplog/publisher_test.cpp)
 add_ha_test(batch_oplog_pruning_coordinator_test
             ha/snapshot/batch_oplog/pruning_coordinator_test.cpp)
 add_ha_test(batch_oplog_snapshot_gc_test ha/snapshot/batch_oplog/gc_test.cpp)
+add_ha_test(batch_oplog_gc_pruning_edge_test
+             ha/snapshot/batch_oplog/gc_pruning_edge_test.cpp)
 add_ha_test(batch_oplog_snapshot_coordinator_test
             ha/snapshot/batch_oplog/coordinator_test.cpp)
 add_ha_test(batch_oplog_snapshot_promotion_test
@@ -538,6 +634,8 @@ set_tests_properties(dummy_client_object_checksum_test
                      PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=1")
 add_store_test(uds_transport_test uds_transport_test.cpp)
 add_store_test(health_check_test health_check_test.cpp)
+add_store_test(real_client_ub_port_watcher_test
+               real_client_ub_port_watcher_test.cpp)
 if(MOONCAKE_OSS_ADAPTER_ENABLED)
   add_store_test(oss_adapter_config_test oss_adapter_config_test.cpp)
   add_store_test(oss_adapter_test oss_adapter_test.cpp)
@@ -555,6 +653,9 @@ add_store_test(mmap_arena_config_test mmap_arena_config_test.cpp)
 add_store_test(mmap_arena_fallback_test mmap_arena_fallback_test.cpp)
 add_store_test(object_data_type_test object_data_type_test.cpp)
 add_subdirectory(e2e)
+# Multi-submaster system tests (real etcd + mooncake_master processes).
+# Only built with STORE_USE_ETCD; see st/CMakeLists.txt.
+add_subdirectory(st)
 
 add_executable(high_availability_test ha/leadership/high_availability_test.cpp)
 target_include_directories(high_availability_test
@@ -657,14 +758,24 @@ add_ha_test(standby_metadata_store_test
 add_ha_test(standby_controller_test ha/standby/standby_controller_test.cpp)
 add_ha_test(oplog_applier_test ha/oplog/oplog_applier_test.cpp)
 add_ha_test(oplog_types_test ha/oplog/oplog_types_test.cpp)
+add_ha_test(oplog_types_edge_test ha/oplog/oplog_types_edge_test.cpp)
 add_ha_test(oplog_batch_codec_test ha/oplog/oplog_batch_codec_test.cpp)
+add_ha_test(oplog_batch_types_test ha/oplog/oplog_batch_types_test.cpp)
+add_ha_test(oplog_batch_standby_reader_edge_test
+             ha/oplog/oplog_batch_standby_reader_edge_test.cpp)
 add_ha_test(oplog_batch_standby_reader_test
             ha/oplog/oplog_batch_standby_reader_test.cpp)
 add_ha_test(ordered_oplog_writer_test ha/oplog/ordered_oplog_writer_test.cpp)
+target_link_libraries(ordered_oplog_writer_test PRIVATE aio)
+add_ha_test(ordered_oplog_writer_edge_test
+            ha/oplog/ordered_oplog_writer_edge_test.cpp)
+target_link_libraries(ordered_oplog_writer_edge_test PRIVATE aio)
 if(MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
   target_compile_definitions(ha_metric_manager_test
                              PRIVATE MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
   target_compile_definitions(ordered_oplog_writer_test
+                             PRIVATE MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
+  target_compile_definitions(ordered_oplog_writer_edge_test
                              PRIVATE MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
 endif()
 add_executable(
@@ -685,12 +796,122 @@ target_link_libraries(shutdown_request_test PRIVATE glog::glog gtest gtest_main
                                                     pthread)
 add_test(NAME shutdown_request_test COMMAND shutdown_request_test)
 add_ha_test(master_service_ha_test ha/master_service_ha_test.cpp)
+add_ha_test(master_service_inter_master_allocation_test
+            master_service_inter_master_allocation_test.cpp)
+
+# Drives several CvmController instances against a real etcd. It takes
+# --etcd_endpoints and brings its own main() to parse it, so gtest_main is not
+# linked; CTest is given the port because it cannot pass flags otherwise.
+# Starts 8 cases and waits for leader/takeover convergence, so give it budget.
+add_executable(cvm_controller_ha_test cvm_controller_ha_test.cpp)
+target_include_directories(cvm_controller_ha_test
+                           PRIVATE ${MOONCAKE_STORE_TESTS_SOURCE_DIR})
+target_link_libraries(
+  cvm_controller_ha_test
+  PRIVATE mooncake_store
+          master_service_test_peer
+          transfer_engine
+          cachelib_memory_allocator
+          ${ETCD_WRAPPER_LIB}
+          glog::glog
+          gflags::gflags
+          ibverbs
+          gtest
+          pthread)
+add_test(NAME cvm_controller_ha_test
+         COMMAND cvm_controller_ha_test --etcd_endpoints=127.0.0.1:2379)
+set_tests_properties(cvm_controller_ha_test PROPERTIES TIMEOUT 1200)
+
+# Drives the route refresh paths of MasterClient (10 s read rate limit, error
+# caching, monotonicity, layout rejection, legacy fallback) against a real etcd
+# through its public API only. It takes --etcd_endpoints and brings its own
+# main() to parse it, so gtest_main is not linked; CTest is given the port
+# because it cannot pass flags otherwise. Two cases wait out the 10 s read
+# window, so the budget is bounded but generous. See
+# docs/analyze/route-watch-loop-ut-design.md (T1).
+add_executable(route_refresh_test route_refresh_test.cpp)
+target_include_directories(route_refresh_test
+                           PRIVATE ${MOONCAKE_STORE_TESTS_SOURCE_DIR})
+target_link_libraries(
+  route_refresh_test
+  PRIVATE mooncake_store
+          master_service_test_peer
+          transfer_engine
+          cachelib_memory_allocator
+          ${ETCD_WRAPPER_LIB}
+          glog::glog
+          gflags::gflags
+          ibverbs
+          gtest
+          pthread)
+add_test(NAME route_refresh_test
+         COMMAND route_refresh_test --etcd_endpoints=127.0.0.1:2379)
+set_tests_properties(route_refresh_test PROPERTIES TIMEOUT 300)
+
+# Drives the route publication side of EtcdViewStore (one transaction for the
+# assignment and the aggregated route table, the PublishRouteTable compare
+# matrix, the bootstrap catch-up publication, watch events that carry the
+# whole table) against a real etcd through its public static API only. It takes
+# --etcd_endpoints and brings its own main() to parse it, so gtest_main is not
+# linked; CTest is given the port because it cannot pass flags otherwise. No
+# case waits for a timeout, so the budget is generous. See the RP track of the
+# SubMaster HA chapter 2 UT/ST design (§3.3.1).
+add_executable(route_publish_etcd_test route_publish_etcd_test.cpp)
+target_include_directories(route_publish_etcd_test
+                           PRIVATE ${MOONCAKE_STORE_TESTS_SOURCE_DIR})
+target_link_libraries(
+  route_publish_etcd_test
+  PRIVATE mooncake_store
+          master_service_test_peer
+          transfer_engine
+          cachelib_memory_allocator
+          ${ETCD_WRAPPER_LIB}
+          glog::glog
+          gflags::gflags
+          ibverbs
+          gtest
+          pthread)
+add_test(NAME route_publish_etcd_test
+         COMMAND route_publish_etcd_test --etcd_endpoints=127.0.0.1:2379)
+set_tests_properties(route_publish_etcd_test PROPERTIES TIMEOUT 300)
+
+# Drives the Store lease / segment isolation contracts of EtcdViewStore
+# (isolation CAS and fencing, descriptor merge rules, registration lease
+# lifetime) against a real etcd through its public static API only. It takes
+# --etcd_endpoints and brings its own main() to parse it, so gtest_main is not
+# linked; CTest is given the port because it cannot pass flags otherwise. Two
+# cases wait for a lease to expire. See the SubMaster HA chapter 9 test
+# design (E track).
+add_executable(store_lease_etcd_test store_lease_etcd_test.cpp)
+target_include_directories(store_lease_etcd_test
+                           PRIVATE ${MOONCAKE_STORE_TESTS_SOURCE_DIR})
+target_link_libraries(
+  store_lease_etcd_test
+  PRIVATE mooncake_store
+          master_service_test_peer
+          transfer_engine
+          cachelib_memory_allocator
+          ${ETCD_WRAPPER_LIB}
+          glog::glog
+          gflags::gflags
+          ibverbs
+          gtest
+          pthread)
+add_test(NAME store_lease_etcd_test
+         COMMAND store_lease_etcd_test --etcd_endpoints=127.0.0.1:2379)
+set_tests_properties(store_lease_etcd_test PROPERTIES TIMEOUT 300)
+
+# Store lease loop period: environment resolution + gflag bridge. Pure, but it
+# exercises client_service.cpp, so it links the store library and gflags.
+add_store_test(store_lease_interval_config_test
+               store_lease_interval_config_test.cpp)
+target_link_libraries(store_lease_interval_config_test PRIVATE gflags::gflags)
 
 foreach(
   target
   hot_standby_service_test oplog_applier_test oplog_batch_codec_test
-  oplog_batch_standby_reader_test oplog_batch_storage_test
-  ordered_oplog_writer_test)
+  oplog_batch_standby_reader_test oplog_batch_standby_reader_edge_test
+  oplog_batch_storage_test ordered_oplog_writer_test)
   target_link_libraries(${target} PRIVATE Mooncake::xxhash)
 endforeach()
 
@@ -706,3 +927,51 @@ target_include_directories(hf3fs_resource_manager_test BEFORE
 target_link_libraries(hf3fs_resource_manager_test PRIVATE gtest gtest_main
                                                           pthread)
 add_test(NAME hf3fs_resource_manager_test COMMAND hf3fs_resource_manager_test)
+
+# Incremental-coverage UT: request-validation, local health-socket and
+# in-memory member-table paths that need no etcd cluster or hardware.
+add_store_test(cvm_http_server_api_test cvm_http_server_api_test.cpp)
+add_store_test(submaster_watchdog_health_test
+               submaster_watchdog_health_test.cpp)
+add_store_test(inter_master_rpc_members_test
+               inter_master_rpc_members_test.cpp)
+
+# Incremental-coverage UT round 2: HTTP routes, RPC member table, watchdog
+# socket edges, controller local views and etcd-view-store entry points.
+add_store_test(cvm_http_server_routes_test cvm_http_server_routes_test.cpp)
+add_store_test(inter_master_rpc_edges_test inter_master_rpc_edges_test.cpp)
+add_store_test(submaster_watchdog_edges_test
+               submaster_watchdog_edges_test.cpp)
+add_store_test(cvm_controller_local_view_test
+               cvm_controller_local_view_test.cpp)
+add_store_test(etcd_view_store_entrypoints_test
+               etcd_view_store_entrypoints_test.cpp)
+
+# Incremental-coverage integration UT: CVM HTTP surface + EtcdViewStore
+# against a real etcd (skips as a whole when etcd is unreachable).
+add_store_test(cvm_http_server_etcd_test cvm_http_server_etcd_test.cpp)
+
+if(TARGET nof_store_daemon)
+  add_test(
+    NAME nof_store_daemon_arguments_test
+    COMMAND ${CMAKE_COMMAND} -DDAEMON=$<TARGET_FILE:nof_store_daemon>
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/daemon_arguments_test.cmake)
+endif()
+
+if(TARGET mooncake_master)
+  add_test(
+    NAME master_ha_mode_arguments_test
+    COMMAND ${CMAKE_COMMAND} -DMASTER=$<TARGET_FILE:mooncake_master>
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/daemon_arguments_test.cmake)
+endif()
+
+# Incremental-coverage integration UT: fenced assignment/CAS helpers,
+# partition routes, leader compares, malformed payloads and the three watch
+# families of EtcdViewStore against a real etcd.
+add_store_test(etcd_view_store_watch_cas_test
+               etcd_view_store_watch_cas_test.cpp)
+
+# Incremental-coverage UT: CVM partition-ownership layout / lifecycle helpers
+# of MasterService, reached through the test peer (etcd-free, thread-free).
+add_store_test(master_service_cvm_incremental_test
+               master_service_cvm_incremental_test.cpp)

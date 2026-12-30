@@ -143,6 +143,16 @@ struct ReplicateConfig {
     // Per-key opaque residency affinity metadata.
     struct_pack::compatible<std::vector<std::string>, 4> residency_affinity_ids;
 
+    // Permit replacing one best-effort memory replica with a NoF SSD replica.
+    struct_pack::compatible<bool, 5> allow_nof_ssd_fallback;
+
+    bool AllowsNofSsdFallback() const {
+        return allow_nof_ssd_fallback.value_or(false) && replica_num == 1 &&
+               nof_replica_num == 0 && dfs_replica_num == 0 &&
+               !prefer_alloc_in_same_node && preferred_segments.empty() &&
+               preferred_segment.empty();
+    }
+
     bool HasValidKeyHints(size_t key_count) const {
         return (!group_ids || group_ids->size() == key_count) &&
                (!residency_affinity_ids ||
@@ -501,6 +511,10 @@ class Replica {
     // The endpoint get_descriptor() would send a reader to, without building
     // the descriptor; none for kinds whose descriptor names no endpoint.
     [[nodiscard]] std::optional<std::string> transport_endpoint() const;
+
+    // The id of the segment this replica's buffer was carved from; empty for
+    // replica kinds that carry no buffer.
+    [[nodiscard]] std::optional<std::string> segment_id() const;
 
     // True while the replica's storage can serve a read: a buffer still
     // allocated on a live segment whose client is serving, or a local-disk
@@ -1155,6 +1169,22 @@ inline std::vector<std::optional<std::string>> Replica::get_segment_names()
         return segment_names;
     }
     return std::vector<std::optional<std::string>>();
+}
+
+inline std::optional<std::string> Replica::segment_id() const {
+    if (const auto* data = std::get_if<MemoryReplicaData>(&data_)) {
+        if (data->buffer) {
+            return data->buffer->getSegmentId();
+        }
+        return std::nullopt;
+    }
+    if (const auto* data = std::get_if<NoFReplicaData>(&data_)) {
+        if (data->buffer) {
+            return data->buffer->getSegmentId();
+        }
+        return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 inline std::ostream& operator<<(std::ostream& os, const Replica& replica) {

@@ -82,6 +82,10 @@ struct UbBootstrapDesc {
     // IDs alone are insufficient for providers that resolve CTP state from
     // private descriptor data.
     std::vector<std::string> jetty_contexts;
+    // RM responder's bound (local EID, requester EID) pairs per Jetty.
+    // Absent for older peers and transports without physical RM routing.
+    using Paths = std::vector<std::pair<std::string, std::string>>;
+    std::vector<Paths> rm_paths;
     std::string trans_mode;
     uint64_t endpoint_generation = 0;
     uint64_t segment_generation = 0;
@@ -106,6 +110,7 @@ inline void to_json(nlohmann::json& j, const UbBootstrapDesc& desc) {
                        {"segment_generation", desc.segment_generation},
                        {"capabilities", desc.capabilities},
                        {"reply_msg", desc.reply_msg}};
+    if (!desc.rm_paths.empty()) j["rm_paths"] = desc.rm_paths;
 }
 
 inline void from_json(const nlohmann::json& j, UbBootstrapDesc& desc) {
@@ -124,6 +129,7 @@ inline void from_json(const nlohmann::json& j, UbBootstrapDesc& desc) {
     desc.jetty_uasids = j.value("jetty_uasids", std::vector<uint32_t>{});
     desc.jetty_contexts =
         j.value("jetty_contexts", std::vector<std::string>{});
+    desc.rm_paths = j.value("rm_paths", std::vector<UbBootstrapDesc::Paths>{});
     desc.trans_mode = j.value("trans_mode", "");
     desc.endpoint_generation = j.value("endpoint_generation", uint64_t{0});
     desc.segment_generation = j.value("segment_generation", uint64_t{0});

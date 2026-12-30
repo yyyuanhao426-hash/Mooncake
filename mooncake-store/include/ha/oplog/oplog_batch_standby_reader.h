@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -18,6 +19,7 @@ enum class OpLogBatchStandbyPollDisposition {
     RETRYABLE,
     REBOOTSTRAP_REQUIRED,
     FATAL,
+    WAITING_FOR_SUFFIX,
 };
 
 struct OpLogBatchStandbyPollResult {
@@ -30,6 +32,9 @@ struct OpLogBatchStandbyPollResult {
     size_t applied_batches{0};
     DurablePrefix durable_prefix{};
     uint64_t compaction_floor{0};
+    ErrorCode initial_fatal_error{ErrorCode::OK};
+    ErrorCode floor_read_error{ErrorCode::OK};
+    ErrorCode floor_recheck_error{ErrorCode::OK};
 };
 
 class OpLogBatchStandbyReader {
@@ -38,19 +43,27 @@ class OpLogBatchStandbyReader {
                             OpLogApplier& applier,
                             std::string source_id = std::string());
 
-    OpLogBatchStandbyPollResult PollOnce(size_t max_batches = 1024);
+    OpLogBatchStandbyPollResult PollOnce(
+        size_t max_batches = 1024, bool serializable = false,
+        const std::function<bool()>& cancelled = {});
     // Seed the reader after a materialized snapshot. The next poll starts at
-    // cursor.batch_id + 1 and validates the complete suffix.
-    ErrorCode SetBaselineCursor(const DurablePrefix& cursor);
+    // cursor.batch_id + 1 and validates the complete suffix. A partition
+    // without its first write can seed an empty cursor before a prefix exists.
+    ErrorCode SetBaselineCursor(const DurablePrefix& cursor,
+                                bool durable_prefix_present = true);
     ErrorCode ReadProducerView(ViewVersionId& producer_view_version) const {
         return storage_.ReadProducerView(producer_view_version);
     }
+    // A complete batch in a partial page can precede the durable prefix.
+    uint64_t LastFullyAppliedBatchId() const;
     std::optional<DurablePrefix> GetLastAppliedDurablePrefix() const {
         return last_applied_durable_prefix_;
     }
 
    private:
-    OpLogBatchStandbyPollResult PollBatches(size_t max_batches, uint64_t floor);
+    OpLogBatchStandbyPollResult PollBatches(
+        size_t max_batches, uint64_t floor, bool serializable,
+        const std::function<bool()>& cancelled);
     OpLogBatchStorage storage_;
     OpLogApplier& applier_;
     bool batch_format_seen_{false};

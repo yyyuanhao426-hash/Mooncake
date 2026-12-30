@@ -187,6 +187,22 @@ if(WITH_STORE)
       store PUBLIC transfer_engine glog::glog gflags::gflags mooncake_store
                    cachelib_memory_allocator)
   endif()
+  if(BUILD_UNIT_TESTS)
+    set(STORE_TEST_LIBRARY_PATH
+        "$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:asio_shared>:$ENV{LD_LIBRARY_PATH}")
+    if(STORE_USE_ETCD)
+      string(APPEND STORE_TEST_LIBRARY_PATH ":${CMAKE_BINARY_DIR}/mooncake-common/etcd")
+    endif()
+    if(TARGET tent_metrics)
+      string(APPEND STORE_TEST_LIBRARY_PATH ":$<TARGET_FILE_DIR:tent_metrics>")
+    endif()
+    add_test(
+      NAME store_replica_config_python_test
+      COMMAND
+        ${CMAKE_COMMAND} -E env PYTHONPATH=$<TARGET_FILE_DIR:store>
+        "LD_LIBRARY_PATH=${STORE_TEST_LIBRARY_PATH}" ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_store_replica_config.py)
+  endif()
 endif()
 
 if(WITH_CONDUCTOR)

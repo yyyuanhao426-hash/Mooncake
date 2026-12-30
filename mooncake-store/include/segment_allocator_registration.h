@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <memory>
+#include <string>
 
 #include "allocator.h"
 
@@ -25,10 +26,16 @@ class SegmentAllocatorRegistration {
         const noexcept {
         return allocator_;
     }
+    // Identifies this generation of the segment: one client names all of its
+    // segments after its hostname, so the name cannot tell them apart.
+    [[nodiscard]] const std::string& GetSegmentId() const noexcept {
+        return segment_id_;
+    }
 
    private:
     SegmentAllocatorRegistration(std::shared_ptr<BufferAllocatorBase> allocator,
                                  SegmentLifetime lifetime,
+                                 std::string segment_id,
                                  bool allocatable = true);
 
     [[nodiscard]] const ClientSessionSharedPtr& GetClientSession()
@@ -48,6 +55,9 @@ class SegmentAllocatorRegistration {
     // carry: draining toggles this flag without invalidating existing buffers.
     std::atomic<bool> allocatable_{true};
     SegmentLifetime lifetime_;
+    // Immutable across allocator and session replacement, so a generation
+    // keeps its identity while the registration is republished.
+    const std::string segment_id_;
 
     friend class AllocatorManager;
     friend class ScopedNoFSegmentAccess;

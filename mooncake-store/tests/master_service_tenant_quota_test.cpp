@@ -72,11 +72,13 @@ class BlockingAllocationStrategy final : public AllocationStrategy {
         const size_t replica_num,
         const std::vector<std::string>& preferred_segments,
         const std::set<std::string>& excluded_segments,
-        const ReplicaType replica_type) override {
+        const ReplicaType replica_type,
+        const std::set<std::string>& excluded_segment_ids =
+            std::set<std::string>()) override {
         BlockOnce();
         return delegate_.Allocate(allocator_manager, slice_length, replica_num,
                                   preferred_segments, excluded_segments,
-                                  replica_type);
+                                  replica_type, excluded_segment_ids);
     }
 
     tl::expected<Replica, ErrorCode> AllocateFrom(

@@ -292,8 +292,31 @@ Status ConfigHelper::loadFromEnv(Config& config) {
                      "ACTIVE-BACKUP");
     setBondingConfig(config, "MC_URMA_BONDING_LEVEL",
                      "transports/ub/bonding_level", "IODIE", "PORT");
+    if (const char* mode = std::getenv("MC_URMA_TRANS_MODE"); mode && *mode) {
+        const auto token = normalizeBondingToken(mode);
+        if (token != "RC" && token != "RM" && token != "UM")
+            return Status::InvalidArgument(
+                "Invalid MC_URMA_TRANS_MODE. Use RC, RM or UM and set "
+                "MC_URMA_JETTY_POOL_ENABLE separately");
+    }
+    if (const char* limit = std::getenv("MC_URMA_MAX_TARGET_JETTIES_PER_NODE");
+        limit && *limit)
+        config.setFromString("transports/ub/max_target_jetties_per_node",
+                             limit);
     setBondingConfig(config, "MC_URMA_TRANS_MODE", "transports/ub/trans_mode",
                      "RC", "RM", "UM");
+    if (const char* raw = std::getenv("MC_URMA_JETTY_POOL_ENABLE");
+        raw && *raw) {
+        const auto flag = normalizeBondingToken(raw);
+        if (flag == "TRUE" || flag == "1" || flag == "ON" || flag == "YES")
+            config.set("transports/ub/jetty_pool/enable", true);
+        else if (flag == "FALSE" || flag == "0" || flag == "OFF" ||
+                 flag == "NO")
+            config.set("transports/ub/jetty_pool/enable", false);
+        else
+            return Status::InvalidArgument(
+                "Invalid MC_URMA_JETTY_POOL_ENABLE, expected true or false");
+    }
     setBoolConfig(config, "MC_UB_NUMA_AFFINITY_ENABLE",
                   "transports/ub/numa_affinity");
     setBoolConfig(config, "MC_UB_ELECTRICAL_NETWORK_ENABLE",

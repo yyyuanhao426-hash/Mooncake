@@ -45,6 +45,9 @@
 #include "ub_allocator.h"
 #endif
 #include "embedded_master.h"
+#include "ub/ub_port_watcher.h"
+#include "ub/ub_health_reporter.h"
+#include "etcd_helper.h"
 #include "environ.h"
 #include "environment_variables.h"
 #include "common/client_buffer_allocation.h"
@@ -112,6 +115,19 @@ namespace mooncake {
 namespace {
 constexpr std::chrono::seconds kIpcRequestRecvTimeout{5};
 
+void LogMetadataQueryFailure(ErrorCode error) {
+    // MasterClient reports transport failures at their source.
+    if (error == ErrorCode::OBJECT_NOT_FOUND ||
+        error == ErrorCode::REPLICA_IS_NOT_READY ||
+        error == ErrorCode::RPC_FAIL || error == ErrorCode::RPC_TIMEOUT) {
+        return;
+    }
+    static logging::LogThrottle throttle;
+    if (throttle.TryAcquire(std::chrono::minutes(1))) {
+        LOG(ERROR) << "Object metadata query failed: " << toString(error);
+    }
+}
+
 // Threshold above which a single transfer slice is considered slow and its
 // breakdown[op.slice] detail line is emitted regardless of sampling.
 // MC_UB_SLOW_SLICE_US overrides the default of 1000us.
@@ -172,18 +188,16 @@ void EmitPutFamilyBreakdown(const char *op, const std::string &key,
                  << " prep_total_us[" << pt.prep_total_us
                  << "] prep_buf_alloc_us[" << pt.prep_buf_alloc_us
                  << "] prep_memcpy_us[" << pt.prep_memcpy_us
-                 << "] prep_split_us[" << pt.prep_split_us
-                 << "] checksum_us[" << st.checksum_us
-                 << "] prepare_us[" << st.prepare_us
+                 << "] prep_split_us[" << pt.prep_split_us << "] checksum_us["
+                 << st.checksum_us << "] prepare_us[" << st.prepare_us
                  << "] query_us[" << st.query_us << "] query_route_us["
                  << st.query_route_us << "] query_rpc_us[" << st.query_rpc_us
                  << "] query_retry_us[" << st.query_retry_us
                  << "] put_start_us[" << st.put_start_us << "] "
                  << FormatTransferSegment(st, true, transfer_total_us)
-                 << " put_end_us[" << st.put_end_us
-                 << "] finalize_us[" << st.finalize_us
-                 << "] cache_invalidate_us[" << st.cache_invalidate_us
-                 << "] revoke_us[" << st.revoke_us
+                 << " put_end_us[" << st.put_end_us << "] finalize_us["
+                 << st.finalize_us << "] cache_invalidate_us["
+                 << st.cache_invalidate_us << "] revoke_us[" << st.revoke_us
                  << "] total_us[" << pt.total_us << "]";
     EmitSliceDiagnostics(op, key, status, ok, sampled, st, local_endpoint);
 }
@@ -210,22 +224,20 @@ void EmitUbSliceBreakdown(const char *op, const std::string &key,
         const size_t n = ut.slices.size();
         for (size_t i = 0; i < n; ++i) {
             const auto &s = ut.slices[i];
-            const int64_t slice_urma_us =
-                (s.done_ts > 0 && s.post_ts > 0)
-                    ? (s.done_ts - s.post_ts) / 1000
-                    : -1;
+            const int64_t slice_urma_us = (s.done_ts > 0 && s.post_ts > 0)
+                                              ? (s.done_ts - s.post_ts) / 1000
+                                              : -1;
             const int64_t slice_queue_us =
                 (s.post_ts > 0 && ut.submit_ts > 0)
                     ? (s.post_ts - ut.submit_ts) / 1000
                     : -1;
             MC_LOG(INFO) << "breakdown[" << op << ".slice] key[" << key
                          << "] engine[classic] slice_idx[" << i << "/" << n
-                         << "] offset["
-                         << s.offset << "] bytes[" << s.bytes << "] src["
-                         << local_endpoint << "] dst[" << s.peer_nic_path
-                         << "] slice_queue_us[" << slice_queue_us
-                         << "] slice_urma_us[" << slice_urma_us
-                         << "] status[" << status << "]";
+                         << "] offset[" << s.offset << "] bytes[" << s.bytes
+                         << "] src[" << local_endpoint << "] dst["
+                         << s.peer_nic_path << "] slice_queue_us["
+                         << slice_queue_us << "] slice_urma_us["
+                         << slice_urma_us << "] status[" << status << "]";
         }
     }
 }
@@ -252,8 +264,7 @@ TentSliceDerived DeriveTentSlice(const UbSliceTiming &s) {
     if (s.route_ready_ns > 0 && s.path_selected_ns >= s.route_ready_ns)
         d.path_us = (int64_t)(s.path_selected_ns - s.route_ready_ns) / 1000;
     if (s.path_selected_ns > 0 && s.segments_ready_ns >= s.path_selected_ns)
-        d.seg_us =
-            (int64_t)(s.segments_ready_ns - s.path_selected_ns) / 1000;
+        d.seg_us = (int64_t)(s.segments_ready_ns - s.path_selected_ns) / 1000;
     if (post > 0 && s.post_returned_ns >= (uint64_t)post)
         d.post_call_us = (int64_t)(s.post_returned_ns - (uint64_t)post) / 1000;
     if (post > 0 && done > 0) d.wire_us = (done - post) / 1000;
@@ -333,13 +344,12 @@ void EmitTentSliceDiagnostics(const char *op, const std::string &key,
                  << "] prep_seg_us_sum[" << seg_sum << "] prep_seg_us_max["
                  << seg_max << "] post_call_us_sum[" << post_sum
                  << "] post_call_us_max[" << post_max << "] wire_us_p50["
-                 << wire_p50 << "] wire_us_p95[" << wire_p95
-                 << "] wire_us_max[" << wire_max << "] wire_us_sum[" << wire_sum
-                 << "] defer_total[" << defer_total << "] attempt_total["
-                 << attempt_total << "] slow_count[" << slow_idx.size()
-                 << "] slowest_idx[" << slowest << "] slowest_offset["
-                 << slowest_slice.offset << "] slowest_wire_us[" << wire_max
-                 << "]";
+                 << wire_p50 << "] wire_us_p95[" << wire_p95 << "] wire_us_max["
+                 << wire_max << "] wire_us_sum[" << wire_sum << "] defer_total["
+                 << defer_total << "] attempt_total[" << attempt_total
+                 << "] slow_count[" << slow_idx.size() << "] slowest_idx["
+                 << slowest << "] slowest_offset[" << slowest_slice.offset
+                 << "] slowest_wire_us[" << wire_max << "]";
 
     constexpr size_t kMaxDetailLines = 8;
     std::sort(slow_idx.begin(), slow_idx.end(), [&derived](size_t a, size_t b) {
@@ -391,7 +401,6 @@ size_t GetNextSegmentSize(size_t remaining,
     return std::min(remaining,
                     DivideRoundUp(balanced_size, alignment) * alignment);
 }
-
 
 bool IsHostStoreSegmentProtocol(const std::string &protocol) {
     return protocol.empty() || protocol == "tcp" || protocol == "rdma" ||
@@ -2281,6 +2290,43 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         }
     }
 
+    // UB port watcher (observation only; design S3,
+    // docs/analyze/store-ub-link-watch-design.md): start after the client is
+    // fully set up. Any failure here degrades to logging and must never fail
+    // setup -- storage-node availability does not depend on the observer.
+    try {
+        ub_port_watcher_ = std::make_shared<UbPortWatcher>(
+            UbPortWatcherConfig::FromEnvironment());
+        ub_port_watcher_->Start();
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "event=ub_port_watch_start_failed error=" << e.what();
+        ub_port_watcher_.reset();
+    }
+
+    // Hand the port table to the client: its store lease loop then publishes
+    // one UB health key per registered endpoint
+    // (docs/analyze/store-ub-health-isolation-design.md §3). The reporter
+    // shares ownership of the watcher, so a snapshot taken by the lease thread
+    // stays valid while teardown stops the watcher here.
+    if (ub_port_watcher_ && client_) {
+        try {
+            client_->SetUbHealthReporter(std::make_shared<UbHealthReporter>(
+                UbHealthReporterConfig::FromEnvironment(),
+                [watcher = ub_port_watcher_]() {
+                    return watcher->SnapshotRecords();
+                },
+                [](const std::string &key, const std::string &value,
+                   int64_t lease_id) {
+                    return EtcdHelper::PutWithLease(key.data(), key.size(),
+                                                    value.data(), value.size(),
+                                                    lease_id) == ErrorCode::OK;
+                }));
+        } catch (const std::exception &e) {
+            LOG(ERROR) << "event=ub_health_report_start_failed error="
+                       << e.what();
+        }
+    }
+
     return {};
 }
 
@@ -2553,6 +2599,21 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
         return {};
     }
 
+    // Stop UB health reporting, then the watcher itself: observation ceases
+    // before resource teardown, and neither failure may block client cleanup
+    // (design S3).
+    if (client_) {
+        client_->SetUbHealthReporter(nullptr);
+    }
+    if (ub_port_watcher_) {
+        try {
+            ub_port_watcher_->Stop();
+        } catch (const std::exception& e) {
+            LOG(ERROR) << "event=ub_port_watch_stop_failed error=" << e.what();
+        }
+        ub_port_watcher_.reset();
+    }
+
     // Drain the prefetch pool before any resource release below. Pool jobs
     // capture shared_ptrs locked at submission, so a job blocked on its
     // metadata RPC keeps Client alive past client_.reset(); segment memory
@@ -2802,6 +2863,10 @@ ErrorCode RealClient::RetryQuarantinedShmsLocked() {
 }
 
 int RealClient::tearDownAll() { return to_py_ret(tearDownAll_internal()); }
+
+bool RealClient::UbPortWatcherRunningForTesting() const {
+    return ub_port_watcher_ && ub_port_watcher_->IsRunning();
+}
 
 int RealClient::mountSegment(const std::string &path, size_t offset,
                              size_t size, const std::string &protocol,
@@ -3782,7 +3847,7 @@ std::vector<tl::expected<void, ErrorCode>> RealClient::batchRemove_internal(
     auto t0_wall = std::chrono::system_clock::now();
     auto results = client_->BatchRemove(keys, force);
     size_t failed = 0;
-    for (const auto& r : results) {
+    for (const auto &r : results) {
         if (!r) ++failed;
     }
     if (breakdown_log || failed > 0) {
@@ -4806,7 +4871,7 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
         auto span = [](auto begin, auto end) -> int64_t {
             if (begin >= end) return 0;
             return std::chrono::duration_cast<std::chrono::microseconds>(end -
-                                                                        begin)
+                                                                         begin)
                 .count();
         };
         GetBufferBreakdownTiming timing;
@@ -4845,14 +4910,7 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
     // queries (SSD heal, direct-read probes) cannot distort this window.
     query_timing = SnapshotQueryTiming(g_request_timing);
     if (!query_result) {
-        if (query_result.error() == ErrorCode::OBJECT_NOT_FOUND ||
-            query_result.error() == ErrorCode::REPLICA_IS_NOT_READY) {
-            // Miss: always emit (see the gating note in log_breakdown).
-            log_breakdown(toString(query_result.error()).c_str(), false, 0);
-            return nullptr;
-        }
-        LOG(ERROR) << "Query failed for key: " << key
-                   << " with error: " << toString(query_result.error());
+        LogMetadataQueryFailure(query_result.error());
         log_breakdown(toString(query_result.error()).c_str(), false, 0);
         return nullptr;
     }
@@ -4991,7 +5049,8 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
     if (!get_result) {
         LOG(ERROR) << "Get failed for key: " << key
                    << " with error: " << toString(get_result.error());
-        log_breakdown(toString(get_result.error()).c_str(), false, total_length);
+        log_breakdown(toString(get_result.error()).c_str(), false,
+                      total_length);
         return nullptr;
     }
 
@@ -5299,11 +5358,7 @@ RealClient::batch_get_buffer_internal(
         const auto &key = keys[i];
 
         if (!query_results[i]) {
-            if (query_results[i].error() != ErrorCode::OBJECT_NOT_FOUND &&
-                query_results[i].error() != ErrorCode::REPLICA_IS_NOT_READY) {
-                LOG(ERROR) << "Query failed for key '" << key
-                           << "': " << toString(query_results[i].error());
-            }
+            LogMetadataQueryFailure(query_results[i].error());
             continue;
         }
 
@@ -6282,18 +6337,18 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_internal(
             auto total_us =
                 std::chrono::duration_cast<std::chrono::microseconds>(now - t0)
                     .count();
-            MC_LOG(INFO) << "breakdown[get_into] key[" << key << "] start_time["
-                         << FormatWallClock(t0_wall) << "] query_us[0]"
-                            " query_route_us["
-                         << query_timing.route_us << "] query_rpc_us["
-                         << query_timing.rpc_us << "] query_retry_us["
-                         << query_timing.retry_us
-                         << "] select_us[0] local_endpoints_us[0]"
-                            " select_replica_us[0] read_us[0]"
-                            " offload_rpc_us[0] transfer_data_us[0]"
-                            " release_buffer_us[0] read_overhead_us[0] total_us["
-                         << total_us << "] type[unknown] mode[unknown] status["
-                         << toString(metadata_result.error()) << "]";
+            MC_LOG(INFO)
+                << "breakdown[get_into] key[" << key << "] start_time["
+                << FormatWallClock(t0_wall) << "] query_us[" << total_us
+                << "] query_route_us[" << query_timing.route_us
+                << "] query_rpc_us[" << query_timing.rpc_us
+                << "] query_retry_us[" << query_timing.retry_us
+                << "] select_us[0] local_endpoints_us[0]"
+                   " select_replica_us[0] read_us[0]"
+                   " offload_rpc_us[0] transfer_data_us[0]"
+                   " release_buffer_us[0] read_overhead_us[0] total_us["
+                << total_us << "] type[unknown] mode[unknown] status["
+                << toString(metadata_result.error()) << "]";
         }
         return tl::unexpected(metadata_result.error());
     }
@@ -6357,8 +6412,7 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_internal(
                      << metadata.local_endpoints_us << "] select_replica_us["
                      << metadata.select_replica_us << "] read_us[" << read_us
                      << "] offload_rpc_us[" << offload_timing.offload_rpc_us
-                     << "] transfer_data_us["
-                     << offload_timing.transfer_data_us
+                     << "] transfer_data_us[" << offload_timing.transfer_data_us
                      << "] release_buffer_us["
                      << offload_timing.release_buffer_us
                      << "] read_overhead_us[" << read_overhead_us
@@ -6851,12 +6905,7 @@ RealClient::build_ranged_read_metadata_from_query_result(
     std::chrono::steady_clock::time_point t_query,
     std::chrono::steady_clock::time_point t0) {
     if (!query_result) {
-        if (query_result.error() == ErrorCode::OBJECT_NOT_FOUND ||
-            query_result.error() == ErrorCode::REPLICA_IS_NOT_READY) {
-            return tl::unexpected(query_result.error());
-        }
-        LOG(ERROR) << "Query failed for key: " << key
-                   << " with error: " << toString(query_result.error());
+        LogMetadataQueryFailure(query_result.error());
         return tl::unexpected(query_result.error());
     }
 
@@ -7096,8 +7145,8 @@ tl::expected<void, ErrorCode> RealClient::put_from_internal(
         pt.total_us = us(std::chrono::steady_clock::now() - t0);
         pt.prep_split_us = us(t_split_done - t0);
         pt.prep_total_us = pt.prep_split_us;
-        EmitPutFamilyBreakdown("put_from", key, status, ok, breakdown_log,
-                               size, t0_wall, pt, g_request_timing,
+        EmitPutFamilyBreakdown("put_from", key, status, ok, breakdown_log, size,
+                               t0_wall, pt, g_request_timing,
                                client_->GetSegmentEndpoint());
     };
 
@@ -8174,11 +8223,7 @@ RealClient::batch_get_into_internal(
         if (!query_results[i]) {
             const auto error = query_results[i].error();
             results[i] = tl::unexpected(error);
-            if (error != ErrorCode::OBJECT_NOT_FOUND &&
-                error != ErrorCode::REPLICA_IS_NOT_READY) {
-                LOG(ERROR) << "Query failed for key '" << key
-                           << "': " << toString(error);
-            }
+            LogMetadataQueryFailure(error);
             continue;
         }
 
@@ -8325,8 +8370,7 @@ RealClient::batch_get_into_internal(
                          << prep_us << "] read_us[0] total_us[" << total_us
                          << "] direct_ops[0] mem_ops[0] nof_ops[0]"
                             " disk_ops[0] ssd_offload_ops[0]"
-                         << " success[0] replicas[" << replica_types_log
-                         << "]";
+                         << " success[0] replicas[" << replica_types_log << "]";
         }
         return results;
     }
@@ -8560,16 +8604,15 @@ RealClient::batch_get_into_internal(
                             .count();
         MC_LOG(INFO) << "breakdown[batch_get_into] num_keys[" << num_keys
                      << "] start_time["
-                     << FormatWallClock(breakdown_ctx->t0_wall)
-                     << "] query_us[" << query_us << "] query_route_us["
+                     << FormatWallClock(breakdown_ctx->t0_wall) << "] query_us["
+                     << query_us << "] query_route_us["
                      << breakdown_ctx->query_route_us << "] query_rpc_us["
                      << breakdown_ctx->query_rpc_us << "] query_retry_us["
                      << breakdown_ctx->query_retry_us << "] prep_us[" << prep_us
                      << "] read_us[" << read_us << "] total_us[" << total_us
                      << "] direct_ops[" << valid_operations.size()
                      << "] mem_ops["
-                     << (valid_operations.size() - nof_count -
-                         dfs_direct_count)
+                     << (valid_operations.size() - nof_count - dfs_direct_count)
                      << "] nof_ops[" << nof_count << "] disk_ops["
                      << (disk_operations.size() + dfs_direct_count)
                      << "] ssd_offload_ops[" << offload_object_count
@@ -10102,10 +10145,7 @@ RealClient::batch_get_into_multi_buffers_internal(
         if (!query_results[i]) {
             const auto error = query_results[i].error();
             results.emplace_back(tl::unexpected(error));
-            if (error != ErrorCode::OBJECT_NOT_FOUND) {
-                LOG(ERROR) << "Query failed for key '" << key
-                           << "': " << toString(error);
-            }
+            LogMetadataQueryFailure(error);
             continue;
         }
         // Validate replica list
@@ -10670,15 +10710,8 @@ std::vector<Replica::Descriptor> RealClient::get_replica_desc(
     const std::string &key) {
     auto query_result = client_->Query(key);
     if (!query_result) {
-        std::vector<Replica::Descriptor> replica_list = {};
-        if (query_result.error() == ErrorCode::OBJECT_NOT_FOUND ||
-            query_result.error() == ErrorCode::REPLICA_IS_NOT_READY) {
-            LOG(ERROR) << "Object not found for key: " << key;
-        } else {
-            LOG(ERROR) << "Query failed for key: " << key
-                       << " with error: " << toString(query_result.error());
-        }
-        return replica_list;
+        LogMetadataQueryFailure(query_result.error());
+        return {};
     }
     const std::vector<Replica::Descriptor> &replica_list =
         query_result.value().replicas;
@@ -10703,8 +10736,7 @@ RealClient::batch_get_replica_desc(const std::vector<std::string> &keys) {
         if (query_results[i]) {
             replica_map[keys[i]] = query_results[i].value().replicas;
         } else {
-            LOG(ERROR) << "batch_get_replica failed for key: " << keys[i]
-                       << " with error: " << toString(query_results[i].error());
+            LogMetadataQueryFailure(query_results[i].error());
         }
     }
     return replica_map;
@@ -10805,29 +10837,26 @@ RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
                    << result.error();
         if (breakdown_log) {
             mooncake::logging::ScopedTraceId trace(trace_id);
-            MC_LOG(INFO) << "breakdown[offload_rpc_server] mode=pull"
-                         << " num_keys=" << keys.size() << " queue_us="
-                         << std::chrono::duration_cast<
-                                std::chrono::microseconds>(
-                                s->worker_start - handler_start)
-                                .count()
-                         << " batch_get_us="
-                         << std::chrono::duration_cast<
-                                std::chrono::microseconds>(
-                                s->worker_end - s->worker_start)
-                                .count()
-                         << " resume_us="
-                         << std::chrono::duration_cast<
-                                std::chrono::microseconds>(
-                                resumed - s->worker_end)
-                                .count()
-                         << " response_us=0 total_us="
-                         << std::chrono::duration_cast<
-                                std::chrono::microseconds>(
-                                resumed - handler_start)
-                                .count()
-                         << " status=read_fail error_code="
-                         << static_cast<int>(result.error());
+            MC_LOG(INFO)
+                << "breakdown[offload_rpc_server] mode=pull"
+                << " num_keys=" << keys.size() << " queue_us="
+                << std::chrono::duration_cast<std::chrono::microseconds>(
+                       s->worker_start - handler_start)
+                       .count()
+                << " batch_get_us="
+                << std::chrono::duration_cast<std::chrono::microseconds>(
+                       s->worker_end - s->worker_start)
+                       .count()
+                << " resume_us="
+                << std::chrono::duration_cast<std::chrono::microseconds>(
+                       resumed - s->worker_end)
+                       .count()
+                << " response_us=0 total_us="
+                << std::chrono::duration_cast<std::chrono::microseconds>(
+                       resumed - handler_start)
+                       .count()
+                << " status=read_fail error_code="
+                << static_cast<int>(result.error());
         }
         co_return tl::make_unexpected(result.error());
     }
@@ -10941,27 +10970,24 @@ RealClient::batch_get_offload_object_push(
                    << result.error();
         if (breakdown_log) {
             mooncake::logging::ScopedTraceId trace(req.trace_id);
-            MC_LOG(INFO) << "breakdown[offload_rpc_server] mode=push"
-                         << " num_keys=" << req.keys.size() << " queue_us="
-                         << std::chrono::duration_cast<
-                                std::chrono::microseconds>(
-                                s->worker_start - handler_start)
-                                .count()
-                         << " batch_get_us=" << s->batch_get_us
-                         << " transfer_data_us=" << s->transfer_us
-                         << " release_buffer_us=" << s->release_us
-                         << " resume_us="
-                         << std::chrono::duration_cast<
-                                std::chrono::microseconds>(
-                                resumed - s->worker_end)
-                                .count()
-                         << " response_us=0 total_us="
-                         << std::chrono::duration_cast<
-                                std::chrono::microseconds>(
-                                resumed - handler_start)
-                                .count()
-                         << " status=failed error_code="
-                         << static_cast<int>(result.error());
+            MC_LOG(INFO)
+                << "breakdown[offload_rpc_server] mode=push"
+                << " num_keys=" << req.keys.size() << " queue_us="
+                << std::chrono::duration_cast<std::chrono::microseconds>(
+                       s->worker_start - handler_start)
+                       .count()
+                << " batch_get_us=" << s->batch_get_us
+                << " transfer_data_us=" << s->transfer_us
+                << " release_buffer_us=" << s->release_us << " resume_us="
+                << std::chrono::duration_cast<std::chrono::microseconds>(
+                       resumed - s->worker_end)
+                       .count()
+                << " response_us=0 total_us="
+                << std::chrono::duration_cast<std::chrono::microseconds>(
+                       resumed - handler_start)
+                       .count()
+                << " status=failed error_code="
+                << static_cast<int>(result.error());
         }
         co_return tl::unexpected(result.error());
     }
@@ -10977,8 +11003,7 @@ RealClient::batch_get_offload_object_push(
                             .count()
                      << " batch_get_us=" << s->batch_get_us
                      << " transfer_data_us=" << s->transfer_us
-                     << " release_buffer_us=" << s->release_us
-                     << " resume_us="
+                     << " release_buffer_us=" << s->release_us << " resume_us="
                      << std::chrono::duration_cast<std::chrono::microseconds>(
                             resumed - s->worker_end)
                             .count()
@@ -11392,15 +11417,14 @@ RealClient::batch_get_into_offload_object_internal(
         }
         const auto push_end_time = std::chrono::steady_clock::now();
         if (breakdown_log) {
-            MC_LOG(INFO) << "breakdown[offload_read] mode=push"
-                         << " endpoint=" << target_rpc_service_addr
-                         << " num_keys=" << objects.size()
-                         << " total_us="
-                         << std::chrono::duration_cast<
-                                std::chrono::microseconds>(
-                                push_end_time - start_time)
-                                .count()
-                         << " status=ok";
+            MC_LOG(INFO)
+                << "breakdown[offload_read] mode=push"
+                << " endpoint=" << target_rpc_service_addr
+                << " num_keys=" << objects.size() << " total_us="
+                << std::chrono::duration_cast<std::chrono::microseconds>(
+                       push_end_time - start_time)
+                       .count()
+                << " status=ok";
         }
         return {};
     }

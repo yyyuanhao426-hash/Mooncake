@@ -58,18 +58,17 @@ bool ParseBoolEnv(const char* name, bool default_value) {
         return default_value;
     }
     std::string value(raw);
-    std::transform(value.begin(), value.end(), value.begin(),
-                   [](unsigned char c) {
-                       return static_cast<char>(std::tolower(c));
-                   });
+    std::transform(
+        value.begin(), value.end(), value.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (value == "1" || value == "true" || value == "yes" || value == "on") {
         return true;
     }
     if (value == "0" || value == "false" || value == "no" || value == "off") {
         return false;
     }
-    LOG(WARNING) << "Invalid " << name << "='" << raw
-                 << "'; using default " << (default_value ? "on" : "off");
+    LOG(WARNING) << "Invalid " << name << "='" << raw << "'; using default "
+                 << (default_value ? "on" : "off");
     return default_value;
 }
 
@@ -88,8 +87,7 @@ uint32_t ReadMetricsSectionsFromEnv() {
     set("MC_MASTER_METRICS_EVICTION", MasterMetricsSection::kEviction, false);
     set("MC_MASTER_METRICS_IO_PATTERN", MasterMetricsSection::kIoPattern,
         false);
-    set("MC_MASTER_METRICS_PROMOTION", MasterMetricsSection::kPromotion,
-        false);
+    set("MC_MASTER_METRICS_PROMOTION", MasterMetricsSection::kPromotion, false);
     set("MC_MASTER_METRICS_HA", MasterMetricsSection::kHa, true);
     set("MC_MASTER_METRICS_VSEGMENT", MasterMetricsSection::kVsegment, true);
     return sections;
@@ -353,10 +351,10 @@ bool MasterAdminServer::Start() {
                 const uint32_t mask = metrics_sections_;
                 const bool overview =
                     (mask & static_cast<uint32_t>(
-                                 MasterMetricsSection::kOverview)) != 0;
+                                MasterMetricsSection::kOverview)) != 0;
                 const bool ha_enabled =
-                    (mask &
-                     static_cast<uint32_t>(MasterMetricsSection::kHa)) != 0;
+                    (mask & static_cast<uint32_t>(MasterMetricsSection::kHa)) !=
+                    0;
 
                 // Assemble the outer fields into a list and join with ", " so
                 // that hidden sections never leave dangling separators.
@@ -379,13 +377,11 @@ bool MasterAdminServer::Start() {
                 if (ha_enabled) {
                     pieces.push_back(
                         "ha={" +
-                        HAMetricManager::instance().get_summary_string() +
-                        "}");
+                        HAMetricManager::instance().get_summary_string() + "}");
                 }
                 if (overview && snapshot.leader_view.has_value()) {
                     std::ostringstream leader;
-                    leader << "leader="
-                           << snapshot.leader_view->leader_address
+                    leader << "leader=" << snapshot.leader_view->leader_address
                            << ", view_version="
                            << snapshot.leader_view->view_version;
                     pieces.push_back(leader.str());
@@ -393,20 +389,18 @@ bool MasterAdminServer::Start() {
                 // standby 覆盖率（§16.18.2 满配缺口可观测化）：provider
                 // 拷贝于锁内、调用在锁外（live etcd 读不持 state_mutex_）。
                 if (ha_enabled) {
-                    pieces.push_back(
-                        "standby_coverage={" +
-                        std::string(
-                            snapshot.standby_coverage_provider
-                                ? snapshot.standby_coverage_provider()
-                                : std::string("n/a")) +
-                        "}");
+                    pieces.push_back("standby_coverage={" +
+                                     (snapshot.standby_coverage_provider
+                                          ? snapshot.standby_coverage_provider()
+                                          : std::string("n/a")) +
+                                     "}");
                 }
                 if (overview) {
                     pieces.push_back(
-                        "owned_slots=" +
+                        "owned_partitions=" +
                         std::to_string(
                             snapshot.service
-                                ? snapshot.service->GetOwnedSlotCount()
+                                ? snapshot.service->GetOwnedPartitionCount()
                                 : 0u));
                 }
 
@@ -421,9 +415,8 @@ bool MasterAdminServer::Start() {
                 LOG(INFO) << log_stream.str();
                 // vsegment/psegment 术语的周期状态行（独立于 Master Admin
                 // Metrics 巨行；enabled=0 时同样输出以显式表达"未启用"）。
-                if ((mask &
-                     static_cast<uint32_t>(MasterMetricsSection::kVsegment)) !=
-                        0 &&
+                if ((mask & static_cast<uint32_t>(
+                                MasterMetricsSection::kVsegment)) != 0 &&
                     snapshot.service) {
                     LOG(INFO) << snapshot.service->GetVSegmentStatusLogLine();
                     const auto storage_line =

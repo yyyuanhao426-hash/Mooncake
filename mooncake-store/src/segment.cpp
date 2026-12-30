@@ -231,7 +231,8 @@ ErrorCode ScopedSegmentAccess::MountSegment(
             }
             auto registration =
                 segment_manager_->allocator_manager_.addAllocator(
-                    segment.name, allocator, std::move(owner_session));
+                    segment.name, allocator, std::move(owner_session),
+                    UuidToString(segment.id));
             segment_manager_->client_segments_[client_id].push_back(segment.id);
             segment_manager_->mounted_segments_[segment.id] = {
                 segment, SegmentStatus::OK, allocator, registration};
@@ -274,7 +275,8 @@ ErrorCode ScopedSegmentAccess::MountSegment(
 
     allocator->AttachUsageTracker(segment_manager_->usage_tracker_);
     auto registration = segment_manager_->allocator_manager_.addAllocator(
-        segment.name, allocator, std::move(owner_session));
+        segment.name, allocator, std::move(owner_session),
+        UuidToString(segment.id));
     segment_manager_->client_segments_[client_id].push_back(segment.id);
     segment_manager_->mounted_segments_[segment.id] = {
         segment, SegmentStatus::OK, std::move(allocator), registration};
@@ -860,6 +862,23 @@ ErrorCode ScopedSegmentAccess::GetSegmentStatusById(
     return ErrorCode::OK;
 }
 
+ErrorCode ScopedSegmentAccess::SetSegmentAllocatable(const UUID& segment_id,
+                                                     bool allocatable) {
+    auto mounted_segment_it =
+        segment_manager_->mounted_segments_.find(segment_id);
+    if (mounted_segment_it == segment_manager_->mounted_segments_.end()) {
+        return ErrorCode::SEGMENT_NOT_FOUND;
+    }
+    // Only the drain gate moves: existing buffers and the segment's identity
+    // are untouched, so a segment that is closed here can be reopened by a
+    // later remount without invalidating anything a reader holds.
+    if (mounted_segment_it->second.allocator_registration) {
+        mounted_segment_it->second.allocator_registration->SetAllocatable(
+            allocatable);
+    }
+    return ErrorCode::OK;
+}
+
 ErrorCode ScopedSegmentAccess::SetSegmentStatusByName(
     const std::string& segment_name, SegmentStatus status) {
     auto segment_id_it =
@@ -965,7 +984,7 @@ ErrorCode ScopedNoFSegmentAccess::MountSegment(const NoFSegment& segment,
 
     allocator->AttachUsageTracker(nof_segment_manager_->usage_tracker_);
     auto registration = nof_segment_manager_->allocator_manager_.addAllocator(
-        segment.name, allocator);
+        segment.name, allocator, nullptr, UuidToString(segment.id));
     nof_segment_manager_->client_segments_[client_id].push_back(segment.id);
     nof_segment_manager_->mounted_segments_[segment.id] = {
         segment, client_id, SegmentStatus::OK, std::move(allocator),

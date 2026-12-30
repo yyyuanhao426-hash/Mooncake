@@ -20,6 +20,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <cstring>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -36,16 +37,24 @@
 #include "etcd_helper.h"
 #endif
 #include "common/network.h"
+#include "cvm/cvm_keys.h"
+#include "cvm/etcd_view_store.h"
+#include "ha/oplog/oplog_batch_codec.h"
 #include "ha/kv/ha_kv_backend_factory.h"
 #include "ha/leadership/leader_coordinator_factory.h"
 #include "ha/leadership/high_availability_test_fixture.h"
 #include "ha/leadership/master_service_supervisor.h"
 #include "ha/oplog/oplog_batch_storage.h"
 #include "ha/oplog/oplog_types.h"
+#include "ha/snapshot/batch_oplog/metadata.h"
+#include "ha/snapshot/object/backends/local/local_file_snapshot_object_store.h"
 #include "master_client.h"
 #include "master_service.h"
 #include "shutdown_request.h"
 #include "types.h"
+
+// GCC profiles need an explicit dump for children that stop via _exit.
+extern "C" void __gcov_dump() __attribute__((weak));
 
 namespace mooncake {
 namespace testing {
@@ -55,6 +64,8 @@ DEFINE_string(etcd_test_key_prefix, "mooncake-store/test/",
               "The prefix of the test keys in ETCD");
 DEFINE_bool(ha_supervisor_child, false,
             "Run a real HA supervisor for the parent integration test");
+DEFINE_string(ha_supervisor_submaster_state, "", "Run a SubMaster in this temporary directory");
+DEFINE_bool(ha_supervisor_submaster_snapshots, false, "Enable local partition snapshots");
 DEFINE_int32(ha_supervisor_rpc_port, 0, "Child supervisor RPC port");
 DEFINE_int32(ha_supervisor_admin_port, 0, "Child supervisor admin port");
 DEFINE_string(ha_supervisor_cluster_id, "", "Child supervisor cluster ID");
@@ -67,6 +78,8 @@ DEFINE_int64(ha_supervisor_client_live_ttl_sec, DEFAULT_CLIENT_LIVE_TTL_SEC,
              "Child client active TTL");
 DEFINE_int64(ha_supervisor_client_suspicion_ttl_sec,
              DEFAULT_CLIENT_SUSPICION_TTL_SEC, "Child client suspicion TTL");
+DEFINE_int64(ha_supervisor_leader_lease_ttl_sec,
+             DEFAULT_MASTER_VIEW_LEASE_TTL_SEC, "Child leadership lease TTL");
 
 void HighAvailabilityTest::SetUpTestSuite() {
     // Initialize glog
@@ -232,6 +245,15 @@ class SupervisorChildProcess {
         etcd_endpoints_ = std::move(endpoints);
     }
 
+    void SetLeaderLeaseTtl(std::chrono::seconds ttl) {
+        leader_lease_ttl_ = ttl;
+    }
+
+    void UseSubmasterMode(std::string directory, bool snapshots) {
+        submaster_directory_ = std::move(directory);
+        submaster_snapshots_ = snapshots;
+    }
+
     bool Start() {
         // The parent may run client threads, so build everything the child
         // needs before fork(); between fork and exec the child only calls
@@ -245,6 +267,8 @@ class SupervisorChildProcess {
             "--ha_supervisor_cluster_id=" + cluster_id_,
             std::string("--ha_supervisor_enable_oplog=") +
                 (enable_oplog_ ? "true" : "false"),
+            "--ha_supervisor_leader_lease_ttl_sec=" +
+                std::to_string(leader_lease_ttl_.count()),
             "--ha_supervisor_client_live_ttl_sec=" +
                 std::to_string(client_live_ttl_sec_),
             "--ha_supervisor_client_suspicion_ttl_sec=" +
@@ -252,6 +276,11 @@ class SupervisorChildProcess {
         };
         if (!shutdown_file_.empty()) {
             args.push_back("--ha_supervisor_shutdown_file=" + shutdown_file_);
+        }
+        if (!submaster_directory_.empty()) {
+            args.push_back("--ha_supervisor_submaster_state=" + submaster_directory_);
+            args.push_back(std::string("--ha_supervisor_submaster_snapshots=") +
+                           (submaster_snapshots_ ? "true" : "false"));
         }
         std::vector<char*> argv;
         for (auto& arg : args) {
@@ -329,6 +358,9 @@ class SupervisorChildProcess {
     std::string shutdown_file_;
     int64_t client_live_ttl_sec_;
     int64_t client_suspicion_ttl_sec_;
+    std::chrono::seconds leader_lease_ttl_{DEFAULT_MASTER_VIEW_LEASE_TTL_SEC};
+    std::string submaster_directory_;
+    bool submaster_snapshots_ = false;
     std::string etcd_endpoints_ = FLAGS_etcd_endpoints;
 };
 
@@ -394,7 +426,26 @@ int RunSupervisorChild() {
     config.ha_backend_connstring = FLAGS_etcd_endpoints;
     config.etcd_endpoints = FLAGS_etcd_endpoints;
     config.cluster_id = FLAGS_ha_supervisor_cluster_id;
+    config.ha_leader_lease_ttl_sec = FLAGS_ha_supervisor_leader_lease_ttl_sec;
     config.enable_oplog = FLAGS_ha_supervisor_enable_oplog;
+
+    const auto& state_dir = FLAGS_ha_supervisor_submaster_state;
+    if (!state_dir.empty()) {
+        config.ha_mode = "submaster";
+        config.enable_oplog_snapshot = FLAGS_ha_supervisor_submaster_snapshots;
+        config.snapshot_object_store_type = "local";
+        config.submaster_etcd_backend_quota_bytes = 0;
+        if (setenv("MOONCAKE_SUBMASTER_HEALTH_SOCKET",
+                   (state_dir + "/health.sock").c_str(), 1) != 0 ||
+            setenv("MOONCAKE_SUBMASTER_CHECKPOINT_DIR",
+                   (state_dir + "/checkpoints").c_str(), 1) != 0 ||
+            setenv("MOONCAKE_SNAPSHOT_LOCAL_PATH",
+                   (state_dir + "/snapshots").c_str(), 1) != 0 ||
+            unsetenv("MOONCAKE_SUBMASTER_MASTER_LOCK_FD") != 0 ||
+            unsetenv("MOONCAKE_SUBMASTER_SNAPSHOT_RPC_PORT") != 0) {
+            return 1;
+        }
+    }
 
     // Arm the shutdown bound and the handlers like main() does in HA mode.
     if (!StartShutdownWatchdog(ha::kHaShutdownDeadline) ||
@@ -406,6 +457,16 @@ int RunSupervisorChild() {
         shutdown_requested = [path = FLAGS_ha_supervisor_shutdown_file] {
             std::error_code ec;
             return ShutdownRequested() || std::filesystem::exists(path, ec);
+        };
+    }
+    std::once_flag coverage_dumped;
+    if (!state_dir.empty() && __gcov_dump != nullptr &&
+        std::getenv("GCOV_PREFIX") != nullptr) {
+        shutdown_requested = [observe = std::move(shutdown_requested),
+                              &coverage_dumped] {
+            if (!observe()) return false;
+            std::call_once(coverage_dumped, [] { __gcov_dump(); });
+            return true;
         };
     }
     ha::MasterServiceSupervisor supervisor(config, shutdown_requested);
@@ -1385,6 +1446,377 @@ void CutRelay(TcpRelay& relay) {
 
 }  // namespace
 
+
+class ScopedSubmasterState {
+   public:
+    explicit ScopedSubmasterState(std::string cluster)
+        : cluster(std::move(cluster)) {
+        std::string pattern =
+            (::testing::TempDir() + "mc-submaster-ut-XXXXXX");
+        if (mkdtemp(pattern.data()) != nullptr) {
+            path = std::move(pattern);
+        }
+    }
+
+    ~ScopedSubmasterState() {
+        for (const auto& root : {cvm::CvmNamespaceRoot(cluster),
+                                "/oplog/" + cluster + "/"}) {
+            const auto end = cvm::PrefixEnd(root);
+            EXPECT_EQ(EtcdHelper::DeleteRange(root.data(), root.size(),
+                                             end.data(), end.size()),
+                      ErrorCode::OK);
+        }
+        if (!path.empty()) {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+            EXPECT_FALSE(error) << error.message();
+        }
+    }
+
+    void Put(const std::string& key, const std::string& value) {
+        ASSERT_EQ(EtcdHelper::Put(key.data(), key.size(), value.data(), value.size()),
+                  ErrorCode::OK) << key;
+    }
+
+    void SeedLayout() {
+        std::string value;
+        ASSERT_EQ(cvm::EtcdViewStore::SerializePartitionLayout({}, value), ErrorCode::OK);
+        ASSERT_NO_FATAL_FAILURE(Put(cvm::ClusterMetaKey(cluster), value));
+    }
+
+    void SeedPartition(uint32_t partition, uint64_t epoch,
+                       const std::string& owner,
+                       const std::vector<std::string>& standbys = {}) {
+        cvm::PartitionAssign assignment;
+        assignment.partition_id = partition;
+        assignment.primary_id = owner;
+        assignment.epoch = epoch;
+        assignment.standby_ids = standbys;
+        std::string value;
+        ASSERT_EQ(cvm::EtcdViewStore::SerializePartitionAssign(assignment, value),
+                  ErrorCode::OK);
+        ASSERT_NO_FATAL_FAILURE(Put(cvm::AssignmentKey(cluster, partition), value));
+        ASSERT_NO_FATAL_FAILURE(Put(cvm::PartitionOpLogFenceKey(cluster, partition),
+                                    cvm::PartitionOpLogFenceValue(owner, epoch)));
+    }
+
+    void SeedBatch(uint32_t partition, uint64_t batch_id) {
+        OpLogBatchRecord batch;
+        batch.batch_id = batch_id;
+        batch.first_seq = batch_id;
+        batch.last_seq = batch_id;
+        OpLogEntry entry;
+        entry.op_type = OpType::REMOVE;
+        entry.sequence_id = batch_id;
+        entry.object_key = "already-deleted-" + std::to_string(batch_id);
+        entry.checksum = ComputeOpLogChecksum(entry.payload);
+        batch.entries.push_back(std::move(entry));
+        const auto source = PartitionOpLogSourceId(partition);
+        ASSERT_NO_FATAL_FAILURE(Put(BuildBatchRecordKey(cluster, batch_id, source),
+                                    EncodeOpLogBatchRecord(batch)));
+        ASSERT_NO_FATAL_FAILURE(Put(BuildDurablePrefixKey(cluster, source),
+                                    EncodeDurablePrefix({batch_id, batch_id})));
+    }
+
+    std::string cluster;
+    std::string path;
+};
+
+bool AwaitEtcdValue(SupervisorChildProcess& child, const std::string& key,
+                    const std::string& value, std::chrono::seconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (child.IsRunning() && std::chrono::steady_clock::now() < deadline) {
+        if (ReadEtcdKey(key) == value) return true;
+        std::this_thread::sleep_for(100ms);
+    }
+    return false;
+}
+
+TEST_F(HighAvailabilityTest, SubmasterSupervisorRejectsMissingJournalAndUnsafeSocket) {
+    if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
+    const auto ports = FreePortPairs(2);
+    ASSERT_EQ(ports.size(), 2u);
+    ScopedSubmasterState state(ClusterIdFor("submaster-bad-startup"));
+    ASSERT_FALSE(state.path.empty());
+    const auto log = state.path + "/child.log";
+
+    SupervisorChildProcess without_journal(ports[0].rpc, ports[0].admin,
+                                           state.cluster, false, log);
+    without_journal.UseSubmasterMode(state.path, false);
+    ASSERT_TRUE(without_journal.Start());
+    ExpectExitedWith(without_journal.WaitForExit(10s), 255);
+    EXPECT_TRUE(LogContains(ReadTextFile(log), "Invalid submaster HA configuration"));
+
+    const auto socket_path = state.path + "/health.sock";
+    std::ofstream occupied(socket_path);
+    occupied << "must not be removed by a socket bind";
+    occupied.close();
+    ASSERT_TRUE(occupied);
+    SupervisorChildProcess bad_socket(ports[1].rpc, ports[1].admin,
+                                      state.cluster, true, log);
+    bad_socket.UseSubmasterMode(state.path, false);
+    ASSERT_TRUE(bad_socket.Start());
+    ExpectExitedWith(bad_socket.WaitForExit(10s), 255);
+    EXPECT_TRUE(LogContains(ReadTextFile(log), "Failed to bind SubMaster health socket"));
+    EXPECT_EQ(ReadTextFile(socket_path), "must not be removed by a socket bind");
+}
+
+TEST_F(HighAvailabilityTest, SubmasterSupervisorReplaysOwnerBeforeServing) {
+    if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
+    const auto ports = FreePortPairs(1);
+    ASSERT_EQ(ports.size(), 1u);
+    ScopedSubmasterState state(ClusterIdFor("submaster-owner-startup"));
+    ASSERT_FALSE(state.path.empty());
+    const auto self = "127.0.0.1:" + std::to_string(ports[0].rpc);
+    ASSERT_NO_FATAL_FAILURE(state.SeedLayout());
+    ASSERT_NO_FATAL_FAILURE(state.SeedPartition(0, 5, self));
+    ASSERT_NO_FATAL_FAILURE(state.SeedBatch(0, 1));
+
+    const auto log = state.path + "/child.log";
+    SupervisorChildProcess child(ports[0].rpc, ports[0].admin, state.cluster,
+                                 true, log);
+    child.UseSubmasterMode(state.path, true);
+    ASSERT_TRUE(child.Start());
+    ASSERT_TRUE(WaitForServing(child, ports[0].admin, 30s)) << ReadTextFile(log);
+    EXPECT_TRUE(LogContains(ReadTextFile(log), "event=partition_snapshot_rpc_listening"));
+    ASSERT_TRUE(AwaitEtcdValue(child,
+                               cvm::PartitionObjectEstimateKey(state.cluster, 0, true),
+                               "0", 10s)) << ReadTextFile(log);
+    const auto registration = ReadEtcdKey(cvm::MasterRegistrationKey(state.cluster, self));
+    ASSERT_TRUE(registration);
+    cvm::MasterRegistration member;
+    ASSERT_EQ(cvm::EtcdViewStore::DeserializeMasterRegistration(*registration, member),
+              ErrorCode::OK);
+    EXPECT_NE(member.snapshot_rpc_port, 0u);
+    EXPECT_NE(member.snapshot_rpc_port, static_cast<uint32_t>(ports[0].rpc));
+
+    ASSERT_TRUE(child.Signal(SIGTERM));
+    ExpectExitedWith(child.WaitForExit(12s), 0);
+}
+
+TEST_F(HighAvailabilityTest, SubmasterSupervisorReportsProgressAndHistoryGapSeparately) {
+    if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
+    const auto ports = FreePortPairs(1);
+    ASSERT_EQ(ports.size(), 1u);
+    ScopedSubmasterState state(ClusterIdFor("submaster-standby-progress"));
+    ASSERT_FALSE(state.path.empty());
+    const std::string owner = "127.0.0.2:5010";
+    const auto self = "127.0.0.1:" + std::to_string(ports[0].rpc);
+    ASSERT_NO_FATAL_FAILURE(state.SeedLayout());
+    cvm::MasterRegistration member;
+    member.master_id = owner;
+    member.address = owner;
+    member.host_id = "127.0.0.2";
+    member.role = static_cast<int32_t>(cvm::MasterRole::kPrimary);
+    std::string raw;
+    ASSERT_EQ(cvm::EtcdViewStore::SerializeMasterRegistration(member, raw),
+              ErrorCode::OK);
+    ASSERT_NO_FATAL_FAILURE(state.Put(cvm::MasterRegistrationKey(state.cluster, owner), raw));
+    ASSERT_NO_FATAL_FAILURE(state.SeedPartition(0, 7, owner, {self}));
+    ASSERT_NO_FATAL_FAILURE(state.SeedPartition(1, 9, owner, {self}));
+    ASSERT_NO_FATAL_FAILURE(state.SeedBatch(0, 1));
+    ASSERT_NO_FATAL_FAILURE(state.Put(BuildDurablePrefixKey(state.cluster, PartitionOpLogSourceId(1)),
+                                     "malformed"));
+
+    const auto log = state.path + "/child.log";
+    SupervisorChildProcess child(ports[0].rpc, ports[0].admin, state.cluster,
+                                 true, log);
+    child.UseSubmasterMode(state.path, false);
+    ASSERT_TRUE(child.Start());
+    const auto progress = cvm::PartitionStandbyProgressKey(state.cluster, 0, self);
+    ASSERT_TRUE(AwaitEtcdValue(child, progress, "1", 25s)) << ReadTextFile(log);
+    const auto gap = cvm::PartitionSnapshotGapKey(state.cluster, 1, self);
+    ASSERT_TRUE(AwaitEtcdValue(child, gap, "9", 10s)) << ReadTextFile(log);
+    EXPECT_FALSE(ReadEtcdKey(cvm::PartitionStandbyProgressKey(state.cluster, 1, self)));
+    ASSERT_NO_FATAL_FAILURE(state.SeedBatch(0, 2));
+    ASSERT_TRUE(AwaitEtcdValue(child, progress, "2", 10s)) << ReadTextFile(log);
+
+    ASSERT_TRUE(child.Signal(SIGTERM));
+    ExpectExitedWith(child.WaitForExit(12s), 0);
+}
+
+TEST_F(HighAvailabilityTest, SubmasterSupervisorPublishesWarmAdoptionsTogether) {
+    if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
+    const auto ports = FreePortPairs(1);
+    ASSERT_EQ(ports.size(), 1u);
+    ScopedSubmasterState state(ClusterIdFor("submaster-warm-adoption"));
+    ASSERT_FALSE(state.path.empty());
+    const std::string owner = "127.0.0.2:5010";
+    const auto self = "127.0.0.1:" + std::to_string(ports[0].rpc);
+    ASSERT_NO_FATAL_FAILURE(state.SeedLayout());
+    cvm::MasterRegistration old_member;
+    old_member.master_id = owner;
+    old_member.address = owner;
+    old_member.host_id = "127.0.0.2";
+    old_member.role = static_cast<int32_t>(cvm::MasterRole::kPrimary);
+    std::string raw;
+    ASSERT_EQ(cvm::EtcdViewStore::SerializeMasterRegistration(old_member, raw),
+              ErrorCode::OK);
+    // The earlier candidate keeps the test supervisor from finalizing its own
+    // readiness records before both can be read.
+    ASSERT_NO_FATAL_FAILURE(state.Put(cvm::MasterRegistrationKey(state.cluster, owner),
+                                     raw));
+    constexpr uint64_t epoch = 7;
+    for (uint32_t partition : {0, 1, 2}) {
+        ASSERT_NO_FATAL_FAILURE(state.SeedPartition(partition, epoch, owner, {self}));
+    }
+    ASSERT_NO_FATAL_FAILURE(state.SeedBatch(0, 1));
+    ASSERT_NO_FATAL_FAILURE(state.SeedBatch(1, 1));
+
+    const auto log = state.path + "/child.log";
+    SupervisorChildProcess child(ports[0].rpc, ports[0].admin, state.cluster,
+                                 true, log);
+    child.UseSubmasterMode(state.path, false);
+    ASSERT_TRUE(child.Start());
+    for (uint32_t partition : {0, 1, 2}) {
+        ASSERT_TRUE(AwaitEtcdValue(
+            child, cvm::PartitionStandbyProgressKey(state.cluster, partition, self),
+            partition == 2 ? "0" : "1", 15s)) << ReadTextFile(log);
+    }
+
+    using Compare = EtcdHelper::TxnCompare;
+    using Kind = EtcdHelper::TxnCompareKind;
+    std::vector<Compare> compares;
+    std::vector<EtcdHelper::TxnPut> writes;
+    for (uint32_t partition : {0, 1, 2}) {
+        const auto assignment_key = cvm::AssignmentKey(state.cluster, partition);
+        const auto fence_key = cvm::PartitionOpLogFenceKey(state.cluster, partition);
+        cvm::PartitionAssign assignment;
+        ViewVersionId revision = 0;
+        ASSERT_EQ(cvm::EtcdViewStore::LoadPartitionAssign(
+                      state.cluster, partition, assignment, revision), ErrorCode::OK);
+        compares.push_back({assignment_key, Kind::kModRevisionEquals, {},
+                            assignment.mod_revision});
+        compares.push_back({fence_key, Kind::kValueEquals,
+                            cvm::PartitionOpLogFenceValue(owner, epoch)});
+        assignment.primary_id = self;
+        assignment.recovery_source_id = owner;
+        assignment.state = static_cast<int32_t>(cvm::PartitionState::kMigrating);
+        assignment.standby_ids.clear();
+        assignment.epoch = epoch + 1;
+        ASSERT_EQ(cvm::EtcdViewStore::SerializePartitionAssign(assignment, raw),
+                  ErrorCode::OK);
+        writes.emplace_back(assignment_key, raw);
+        writes.emplace_back(fence_key, cvm::PartitionOpLogFenceValue(self, epoch + 1));
+    }
+    ASSERT_EQ(EtcdHelper::TxnCompareAndPut(compares, writes), ErrorCode::OK);
+
+    EtcdRevisionId registration = 0;
+    EtcdRevisionId read_revision = 0;
+    ASSERT_EQ(EtcdHelper::GetRevisioned(
+                  cvm::MasterRegistrationKey(state.cluster, self), false, raw,
+                  registration, read_revision), ErrorCode::OK);
+    EtcdRevisionId batch_revision = 0;
+    for (uint32_t partition : {0, 1, 2}) {
+        cvm::PartitionAssign assignment;
+        ViewVersionId revision = 0;
+        ASSERT_EQ(cvm::EtcdViewStore::LoadPartitionAssign(
+                      state.cluster, partition, assignment, revision), ErrorCode::OK);
+        const auto key = cvm::PartitionReadyKey(state.cluster, partition);
+        const auto value = cvm::PartitionReadyValue(
+            self, assignment.mod_revision, registration, false);
+        ASSERT_TRUE(AwaitEtcdValue(child, key, value, 15s)) << ReadTextFile(log);
+        EtcdRevisionId mod_revision = 0;
+        ASSERT_EQ(EtcdHelper::GetRevisioned(key, false, raw, mod_revision,
+                                          read_revision), ErrorCode::OK);
+        if (batch_revision == 0) batch_revision = mod_revision;
+        EXPECT_EQ(mod_revision, batch_revision)
+            << "warm-adoption readiness must commit in a single etcd transaction";
+    }
+    ASSERT_TRUE(child.Signal(SIGTERM));
+    ExpectExitedWith(child.WaitForExit(12s), 0);
+}
+
+TEST_F(HighAvailabilityTest, SubmasterSupervisorPublishesSnapshotAndBoundsFailures) {
+    if (const auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
+    const auto ports = FreePortPairs(1);
+    ASSERT_EQ(ports.size(), 1u);
+    ScopedSubmasterState state(ClusterIdFor("submaster-snapshot-jobs"));
+    ASSERT_FALSE(state.path.empty());
+    const std::string owner = "127.0.0.2:5010";
+    const auto self = "127.0.0.1:" + std::to_string(ports[0].rpc);
+    ASSERT_NO_FATAL_FAILURE(state.SeedLayout());
+    cvm::MasterRegistration old_member;
+    old_member.master_id = owner;
+    old_member.address = owner;
+    old_member.host_id = "127.0.0.2";
+    std::string raw;
+    ASSERT_EQ(cvm::EtcdViewStore::SerializeMasterRegistration(old_member, raw),
+              ErrorCode::OK);
+    const auto owner_key = cvm::MasterRegistrationKey(state.cluster, owner);
+    ASSERT_NO_FATAL_FAILURE(state.Put(owner_key, raw));
+    EtcdRevisionId term = 0;
+    EtcdRevisionId revision = 0;
+    ASSERT_EQ(EtcdHelper::GetRevisioned(owner_key, false, raw, term, revision),
+              ErrorCode::OK);
+    ASSERT_GT(term, 0);
+    ASSERT_NO_FATAL_FAILURE(state.Put(cvm::CvmLeaderKey(state.cluster),
+                                     cvm::CvmLeaderValue(owner, term)));
+    constexpr uint64_t epoch = 5;
+    for (uint32_t partition : {0, 1}) {
+        ASSERT_NO_FATAL_FAILURE(state.SeedPartition(partition, epoch, owner, {self}));
+    }
+    ASSERT_NO_FATAL_FAILURE(state.SeedBatch(0, 1));
+
+    const auto log = state.path + "/child.log";
+    SupervisorChildProcess child(ports[0].rpc, ports[0].admin, state.cluster,
+                                 true, log);
+    child.UseSubmasterMode(state.path, true);
+    ASSERT_TRUE(child.Start());
+    ASSERT_TRUE(AwaitEtcdValue(
+        child, cvm::PartitionStandbyProgressKey(state.cluster, 0, self), "1",
+        15s)) << ReadTextFile(log);
+    ASSERT_TRUE(AwaitEtcdValue(
+        child, cvm::PartitionStandbyProgressKey(state.cluster, 1, self), "0",
+        15s)) << ReadTextFile(log);
+
+    const cvm::CvmWriteFence fence{.master_id = owner, .term = term};
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    for (uint32_t partition : {0, 1}) {
+        const cvm::PartitionSnapshotJob job{partition, epoch, self, now_ms,
+                                            owner, term};
+        ASSERT_EQ(cvm::EtcdViewStore::UpdatePartitionSnapshotJob(
+                      state.cluster, job, fence), ErrorCode::OK);
+    }
+
+    const auto accepted = ha::BuildBatchOpLogSnapshotLatestKey(
+        state.cluster, PartitionOpLogSourceId(0));
+    const auto absent = ha::BuildBatchOpLogSnapshotLatestKey(
+        state.cluster, PartitionOpLogSourceId(1));
+    std::optional<std::string> latest;
+    bool failed_job = false;
+    const auto deadline = std::chrono::steady_clock::now() + 25s;
+    while (child.IsRunning() && std::chrono::steady_clock::now() < deadline) {
+        latest = ReadEtcdKey(accepted);
+        std::vector<std::pair<cvm::PartitionSnapshotJob, std::string>> jobs;
+        if (cvm::EtcdViewStore::LoadPartitionSnapshotJobs(state.cluster, jobs) ==
+            ErrorCode::OK) {
+            for (const auto& [job, value] : jobs) {
+                if (job.partition_id == 1 && job.failed) failed_job = true;
+            }
+        }
+        if (latest && failed_job) break;
+        std::this_thread::sleep_for(100ms);
+    }
+    ASSERT_TRUE(latest.has_value()) << ReadTextFile(log);
+    ASSERT_TRUE(failed_job) << ReadTextFile(log);
+    EXPECT_FALSE(ReadEtcdKey(absent));
+    const auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(*latest);
+    ASSERT_TRUE(descriptor.has_value());
+    EXPECT_EQ(descriptor->last_included_batch_id, 1u);
+    EXPECT_EQ(descriptor->last_included_seq, 1u);
+    EXPECT_EQ(descriptor->producer_view_version, epoch);
+    LocalFileSnapshotObjectStore store(state.path + "/snapshots");
+    const auto manifest = store.InspectObject(descriptor->manifest_key);
+    ASSERT_TRUE(manifest.has_value());
+    EXPECT_EQ(manifest->stored_size, descriptor->manifest_size);
+    EXPECT_TRUE(LogContains(ReadTextFile(log), "Partition snapshot job exhausted"));
+
+    ASSERT_TRUE(child.Signal(SIGTERM));
+    ExpectExitedWith(child.WaitForExit(12s), 0);
+}
+
 TEST_F(HighAvailabilityTest, ServingLeaderSigtermDrainsAndReleasesLease) {
     if (auto skip_reason = GetEtcdSkipReason(); skip_reason.has_value()) {
         GTEST_SKIP() << *skip_reason;
@@ -1958,6 +2390,7 @@ TEST_F(HighAvailabilityTest, FailedShutdownReleaseExitsNonzero) {
     const auto etcd = FirstEtcdHostPort();
     ASSERT_TRUE(etcd.has_value());
 
+    constexpr auto lease_ttl = 5s;
     ScopedFailPointDir failpoints;
     failpoints.Arm("supervisor_before_shutdown_release");
     const auto ports = FreePortPairs(1);
@@ -1969,6 +2402,7 @@ TEST_F(HighAvailabilityTest, FailedShutdownReleaseExitsNonzero) {
     SupervisorChildProcess child(ports[0].rpc, ports[0].admin, cluster_id,
                                  /*enable_oplog=*/false, log_path);
     child.SetEtcdEndpoints(relay.Endpoint());
+    child.SetLeaderLeaseTtl(lease_ttl);
     ASSERT_TRUE(child.Start());
     const std::string key = MasterViewKey(cluster_id);
     const auto lease_id = WaitForWarmingLeaseId(child, key, 20s);
@@ -1986,14 +2420,14 @@ TEST_F(HighAvailabilityTest, FailedShutdownReleaseExitsNonzero) {
     CutRelay(relay);
     const auto t_cut = std::chrono::steady_clock::now();
 
-    // The child cannot refresh after the cut, so a refresh at the cut leaves
-    // at most the TTL, and at 2 s after it at most 3 s. A reading of 4 s or
-    // more therefore comes from the keeper.
+    // Two seconds after the cut, any refresh from the child leaves at most
+    // lease_ttl - 2s. A larger reading proves the keeper refreshed the lease.
     std::this_thread::sleep_until(t_cut + 2s);
     bool keeper_refreshed = false;
     while (!keeper_refreshed && std::chrono::steady_clock::now() < t_cut + 4s) {
         const auto remaining = LeaseRemainingSeconds(*lease_id);
-        keeper_refreshed = remaining.has_value() && *remaining >= 4;
+        keeper_refreshed =
+            remaining.has_value() && *remaining > (lease_ttl - 2s).count();
         if (!keeper_refreshed) {
             std::this_thread::sleep_for(100ms);
         }
@@ -2023,8 +2457,7 @@ TEST_F(HighAvailabilityTest, FailedShutdownReleaseExitsNonzero) {
 
     keeper.Stop();
     const auto t_stop = std::chrono::steady_clock::now();
-    EXPECT_TRUE(WaitForEtcdKeyGone(
-        key, std::chrono::seconds(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC) + 5s))
+    EXPECT_TRUE(WaitForEtcdKeyGone(key, lease_ttl + 5s))
         << "the lease must expire by TTL once the keeper stops";
     LOG(INFO) << "failed release: release barrier at "
               << MillisBetween(t_sig, t_rel) << " ms after the signal, exit "
@@ -2086,6 +2519,9 @@ TEST_F(HighAvailabilityTest, FailedOrdinaryReleaseThenRequestExitsNonzero) {
 
 namespace {
 
+// Match the test's lease to the conservative whole-second TTL measurement.
+constexpr auto kFailoverLeaseTtl = 5s;
+
 // Times in milliseconds from t_sig, the instant before the signal call.
 struct FailoverMeasurement {
     int64_t remaining_s = 0;
@@ -2101,8 +2537,6 @@ struct FailoverMeasurement {
 // publishes its address. The watch starts before the signal, and the
 // acquisition is observed before the old process is reaped.
 void MeasureFailover(bool graceful, FailoverMeasurement* out) {
-    constexpr auto kLeaseTtl =
-        std::chrono::seconds(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     const auto ports = FreePortPairs(2);
     ASSERT_EQ(ports.size(), 2u);
     const std::string name = graceful ? "failover-sigterm" : "failover-sigkill";
@@ -2117,12 +2551,14 @@ void MeasureFailover(bool graceful, FailoverMeasurement* out) {
 
     SupervisorChildProcess leader(ports[0].rpc, ports[0].admin, cluster_id,
                                   /*enable_oplog=*/false, leader_log);
+    leader.SetLeaderLeaseTtl(kFailoverLeaseTtl);
     ASSERT_TRUE(leader.Start());
     const auto old_lease = WaitForWarmingLeaseId(leader, key, 20s);
     ASSERT_TRUE(old_lease.has_value());
     ASSERT_TRUE(WaitForServing(leader, ports[0].admin, 20s));
     SupervisorChildProcess standby(ports[1].rpc, ports[1].admin, cluster_id,
                                    /*enable_oplog=*/false, standby_log);
+    standby.SetLeaderLeaseTtl(kFailoverLeaseTtl);
     ASSERT_TRUE(standby.Start());
     ASSERT_TRUE(WaitForHealthSubstring(
         standby, ports[1].admin,
@@ -2164,7 +2600,7 @@ void MeasureFailover(bool graceful, FailoverMeasurement* out) {
         [](const MasterViewEventLog::Event& e) {
             return e.type == MasterViewEventLog::kDelete;
         },
-        0, t_sig + kLeaseTtl + 10s, &index);
+        0, t_sig + kFailoverLeaseTtl + 10s, &index);
     ASSERT_TRUE(deleted.has_value()) << "master_view was never deleted";
     const auto acquired = events.WaitFor(
         [&](const MasterViewEventLog::Event& e) {
@@ -2242,7 +2678,10 @@ TEST_F(HighAvailabilityTest, SigkillFailoverWaitsForLeaseTtl) {
     EXPECT_GE(m.deleted_ms, m.margin_ms)
         << "the old key cannot go before the server-reported remaining TTL";
     EXPECT_GE(m.acquired_ms, m.deleted_ms);
-    EXPECT_LE(m.deleted_ms, 1000 * (DEFAULT_MASTER_VIEW_LEASE_TTL_SEC + 5));
+    EXPECT_LE(m.deleted_ms,
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  kFailoverLeaseTtl + 5s)
+                  .count());
     EXPECT_LE(m.serving_ms, 40000);
 }
 
@@ -3062,7 +3501,8 @@ TEST_F(HighAvailabilityTest, OpLogPersistenceInterfaces) {
 }  // namespace mooncake
 
 int main(int argc, char** argv) {
-    // Initialize Google's flags library
+    // Consume GoogleTest flags before parsing the HA-specific flags.
+    ::testing::InitGoogleTest(&argc, argv);
     gflags::ParseCommandLineFlags(&argc, &argv, true);
 
     if (mooncake::testing::FLAGS_ha_supervisor_child) {
@@ -3071,9 +3511,5 @@ int main(int argc, char** argv) {
         return mooncake::testing::RunSupervisorChild();
     }
 
-    // Initialize Google Test
-    ::testing::InitGoogleTest(&argc, argv);
-
-    // Run all tests
     return RUN_ALL_TESTS();
 }

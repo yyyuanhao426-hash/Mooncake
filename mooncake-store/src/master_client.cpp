@@ -13,6 +13,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <sys/syscall.h>
 #include <thread>
 #include <type_traits>
@@ -30,9 +31,10 @@
 #include "types.h"
 #include "common/scoped_vlog_timer.h"
 #include "etcd_helper.h"
+#include "cvm/cvm_keys.h"
 #include "cvm/etcd_view_store.h"
-#include "cvm/slot_hash.h"
-#include "partition/kv_hash_map.h"
+#include "cvm/ha_policy.h"
+#include "cvm/legacy_partition_layout.h"
 #include "master_metric_manager.h"
 #include "version.h"
 
@@ -51,13 +53,23 @@ namespace mooncake {
 
 namespace {
 
-std::optional<uint16_t> ParsePartitionSlot(const std::string& partition_id) {
+void LogMasterRpcFailure(std::string_view method, ErrorCode error,
+                         std::string_view detail) {
+    static logging::LogThrottle throttle;
+    if (throttle.TryAcquire(std::chrono::minutes(1))) {
+        LOG(ERROR) << "Master RPC failed method=" << method
+                   << " error=" << toString(error) << " detail=" << detail;
+    }
+}
+
+std::optional<uint16_t> ParsePartitionId(const std::string& partition_id,
+                                         uint16_t count) {
     uint32_t value = 0;
     const char* begin = partition_id.data();
     const char* end = begin + partition_id.size();
     const auto [ptr, error] = std::from_chars(begin, end, value);
     if (partition_id.empty() || error != std::errc{} || ptr != end ||
-        value >= cvm::SlotCount()) {
+        value >= count || partition_id != std::to_string(value)) {
         return std::nullopt;
     }
     return static_cast<uint16_t>(value);
@@ -641,7 +653,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
     const std::shared_ptr<RpcClientPool::ClientPool>& client_pool,
     Args&&... args) {
     RpcDrainGuard::ScopedCall inflight(rpc_drain_);
-    if (!inflight.ok()) {
+    if (!inflight.ok() || !client_pool) {
         return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
     // Increment RPC counter
@@ -659,17 +671,18 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
                         std::forward<Args>(args)...);
                 });
             if (!ret.has_value()) {
-                LOG(ERROR) << "Client not available";
+                LogMasterRpcFailure(RpcNameTraits<ServiceMethod>::value,
+                                    ErrorCode::RPC_FAIL, "client unavailable");
                 co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
             }
             auto result = co_await std::move(ret.value());
             if (!result) {
-                if (result.error().code == coro_rpc::errc::timed_out) {
-                    LOG(ERROR) << "RPC call timed out: " << result.error().msg;
-                    co_return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
-                }
-                LOG(ERROR) << "RPC call failed: " << result.error().msg;
-                co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+                const auto error = result.error().code == coro_rpc::errc::timed_out
+                                       ? ErrorCode::RPC_TIMEOUT
+                                       : ErrorCode::RPC_FAIL;
+                LogMasterRpcFailure(RpcNameTraits<ServiceMethod>::value,
+                                    error, result.error().msg);
+                co_return tl::make_unexpected(error);
             }
             if (metrics_) {
                 auto end_time = std::chrono::steady_clock::now();
@@ -707,6 +720,13 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_to(
 template <auto ServiceMethod, typename ResultType, typename... Args>
 std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
     size_t input_size, Args&&... args) {
+    return invoke_batch_rpc_at<ServiceMethod, ResultType>(
+        {}, input_size, std::forward<Args>(args)...);
+}
+
+template <auto ServiceMethod, typename ResultType, typename... Args>
+std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc_at(
+    const std::string& address, size_t input_size, Args&&... args) {
     RpcDrainGuard::ScopedCall inflight(rpc_drain_);
     if (!inflight.ok()) {
         return std::vector<tl::expected<ResultType, ErrorCode>>(
@@ -717,7 +737,29 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
     const auto total_start = breakdown_log
                                  ? std::chrono::steady_clock::now()
                                  : std::chrono::steady_clock::time_point{};
-    auto pool = client_accessor_.GetClientPool();
+    auto pool = address.empty()
+                    ? client_accessor_.GetClientPool()
+                    : targeted_accessor_.GetOrCreateClientPool(address);
+    if (!pool) {
+        return std::vector<tl::expected<ResultType, ErrorCode>>(
+            input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
+    }
+    if (!address.empty()) {
+        RoutedTarget target{pool, 0, {}, 0};
+        {
+            std::lock_guard lock(routing_config_mutex_);
+            if (route_revision_ > 0 && !partition_router_.UsesLegacyLayout()) {
+                target.revision = route_revision_;
+                target.address = address;
+                target.routing_generation = routing_config_generation_;
+            }
+        }
+        const auto version = CheckRoutedTargetVersion(target);
+        if (version != ErrorCode::OK) {
+            return std::vector<tl::expected<ResultType, ErrorCode>>(
+                input_size, tl::make_unexpected(version));
+        }
+    }
     const auto pool_end = breakdown_log
                               ? std::chrono::steady_clock::now()
                               : std::chrono::steady_clock::time_point{};
@@ -761,7 +803,8 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
                         .count();
             }
             if (!ret.has_value()) {
-                LOG(ERROR) << "Client not available";
+                LogMasterRpcFailure(RpcNameTraits<ServiceMethod>::value,
+                                    ErrorCode::RPC_FAIL, "client unavailable");
                 co_return std::vector<tl::expected<ResultType, ErrorCode>>(
                     input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
             }
@@ -785,7 +828,8 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
                     (result.error().code == coro_rpc::errc::timed_out)
                         ? ErrorCode::RPC_TIMEOUT
                         : ErrorCode::RPC_FAIL;
-                LOG(ERROR) << "Batch RPC call failed: " << result.error().msg;
+                LogMasterRpcFailure(RpcNameTraits<ServiceMethod>::value,
+                                    err_code, result.error().msg);
                 std::vector<tl::expected<ResultType, ErrorCode>> error_results;
                 error_results.reserve(input_size);
                 for (size_t i = 0; i < input_size; ++i) {
@@ -830,13 +874,18 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
                             .count()
                      << " status=" << (rpc_transport_ok ? "ok" : "rpc_fail");
     }
+    if (rpc_result.size() != input_size) {
+        return std::vector<tl::expected<ResultType, ErrorCode>>(
+            input_size, tl::make_unexpected(ErrorCode::INVALID_VERSION));
+    }
     return rpc_result;
 }
 
 template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
-    RoutedCallTiming* timing, const std::string& tenant_id,
-    const std::string& key, uint32_t rpc_stat_key, Args... args) {
+    const RoutedTarget& initial, RoutedCallTiming* timing,
+    const std::string& tenant_id, const std::string& key, uint32_t rpc_stat_key,
+    Args... args) {
     const auto t_routed_start = timing
                                     ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
@@ -849,7 +898,15 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
         pt_rpc.emplace(rpc_stat_key, SpDiag::PerfLevel::MODULE);
         pt_rpc->Start();
     }
-    auto result = invoke_rpc<ServiceMethod, ReturnType>(args...);
+    const auto invoke_target = [&](const RoutedTarget& target)
+        -> tl::expected<ReturnType, ErrorCode> {
+        const auto compatibility = CheckRoutedTargetVersion(target);
+        if (compatibility != ErrorCode::OK)
+            return tl::make_unexpected(compatibility);
+        return invoke_rpc_with_client_pool<ServiceMethod, ReturnType>(
+            target.pool, args...);
+    };
+    auto result = invoke_target(initial);
     if (pt_rpc) {
         pt_rpc->End(result ? 0 : -1);
     }
@@ -860,8 +917,15 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
                 .count();
     }
 
-    if (!result && (result.error() == ErrorCode::SLOT_NOT_OWNED ||
-                    result.error() == ErrorCode::STALE_ROUTE)) {
+    constexpr std::string_view method = RpcNameTraits<ServiceMethod>::value;
+    constexpr bool safe_transport_retry = method == "ExistKey" ||
+        method == "ProbeKey" || method == "GetReplicaList";
+    const bool transport_failure = !result &&
+        (result.error() == ErrorCode::RPC_FAIL || result.error() == ErrorCode::RPC_TIMEOUT);
+    if (!result && (result.error() == ErrorCode::PARTITION_NOT_OWNED ||
+                    result.error() == ErrorCode::STALE_ROUTE ||
+                    (safe_transport_retry && transport_failure &&
+                     initial.revision > 0))) {
         // 环已变化（成员增删）或分区路由 epoch 过期（owner 推导两模型
         // 切换的瞬态 / vsegment manager 尚未随心跳安装）：都是路由态过期，
         // 刷新路由 + 重切到新 owner，重试一次。
@@ -892,7 +956,8 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
                                    SpDiag::PerfLevel::KEY_MODULE);
         pt_retry.Start();
         const auto t_refresh = std::chrono::steady_clock::now();
-        const bool refresh_ok = RefreshSubmasterRouting() == ErrorCode::OK;
+        const bool refresh_ok =
+            RefreshSubmasterRouting(initial.revision) == ErrorCode::OK;
         if (timing) {
             timing->route_refresh_us =
                 std::chrono::duration_cast<std::chrono::microseconds>(
@@ -900,7 +965,11 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
                     .count();
             ++timing->retry_count;
         }
-        if (refresh_ok && SwitchToSubmaster(tenant_id, key) == ErrorCode::OK) {
+        auto retry_target = refresh_ok
+            ? ResolveRoutedTarget(tenant_id, key)
+            : tl::expected<RoutedTarget, ErrorCode>(
+                  tl::make_unexpected(ErrorCode::STALE_ROUTE));
+        if (retry_target && (!transport_failure || retry_target->pool != initial.pool)) {
             if (timing) {
                 timing->retry_switch_us =
                     std::chrono::duration_cast<std::chrono::microseconds>(
@@ -909,7 +978,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
                     timing->route_refresh_us;
             }
             const auto t_retry = std::chrono::steady_clock::now();
-            auto retry_result = invoke_rpc<ServiceMethod, ReturnType>(args...);
+            auto retry_result = invoke_target(*retry_target);
             if (timing) {
                 timing->rpc_retry_us =
                     std::chrono::duration_cast<std::chrono::microseconds>(
@@ -920,7 +989,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
             return retry_result;
         }
         pt_retry.End(-1);
-    } else if (!result && result.error() == ErrorCode::SLOT_MIGRATING) {
+    } else if (!result && result.error() == ErrorCode::PARTITION_MIGRATING) {
         // owner 已 expected 但元数据尚未 import/replay 完成：环不变，退避
         // （有界）后原地重试，等待元数据就绪。
         // 迁移窗口期退避总时长（含 sleep + 重试 RPC），DEBUG 级：
@@ -932,11 +1001,11 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
         const auto t_backoff = std::chrono::steady_clock::now();
         for (int i = 0; i < kMaxRetries; ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20 << i));
-            auto attempt = invoke_rpc<ServiceMethod, ReturnType>(args...);
+            auto attempt = invoke_target(initial);
             if (timing) {
                 ++timing->backoff_count;
             }
-            if (!attempt || attempt.error() != ErrorCode::SLOT_MIGRATING) {
+            if (attempt || attempt.error() != ErrorCode::PARTITION_MIGRATING) {
                 if (timing) {
                     timing->backoff_us =
                         std::chrono::duration_cast<std::chrono::microseconds>(
@@ -961,7 +1030,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
 }
 
 template <typename ResultType, typename SendGroupFn>
-void MasterClient::RetryBatchOnStaleRoute(
+bool MasterClient::RetryBatchOnStaleRoute(
     const std::string& tenant_id, const std::vector<std::string>& keys,
     std::vector<tl::expected<ResultType, ErrorCode>>& results,
     SendGroupFn send_group) {
@@ -974,11 +1043,10 @@ void MasterClient::RetryBatchOnStaleRoute(
     //   - SLOT_MIGRATING：owner 已 expected 但元数据未就绪（迁移窗口）→
     //     轻量退避一轮后与上类共用同一次重发（单 key 路径的 3 次退避在
     //     batch 聚合下收敛为 1 次，秒级导入完成即成功，未完成靠上层重试）；
-    //   - UNAVAILABLE_IN_CURRENT_STATUS：首轮空分组占位（无 owner，可能
-    //     为 rank 空缺瞬态）→ 刷新后重分组可修复；服务端若真返回同码，
-    //     重发后仍失败保持终态，语义不变。
+    // Missing owners use PARTITION_NOT_OWNED. Generic service
+    // unavailability is insufficient evidence to repeat a write.
     if (keys.size() != results.size()) {
-        return;  // 规模不匹配属调用方缺陷：保持首轮结果，不重试
+        return false;
     }
     std::vector<std::string> failed_keys;
     std::vector<size_t> orig_indices;
@@ -987,11 +1055,10 @@ void MasterClient::RetryBatchOnStaleRoute(
         if (!results[i]) {
             const ErrorCode err = results[i].error();
             if (err == ErrorCode::STALE_ROUTE ||
-                err == ErrorCode::SLOT_NOT_OWNED ||
-                err == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+                err == ErrorCode::PARTITION_NOT_OWNED) {
                 failed_keys.push_back(keys[i]);
                 orig_indices.push_back(i);
-            } else if (err == ErrorCode::SLOT_MIGRATING) {
+            } else if (err == ErrorCode::PARTITION_MIGRATING) {
                 has_migrating = true;
                 failed_keys.push_back(keys[i]);
                 orig_indices.push_back(i);
@@ -999,7 +1066,7 @@ void MasterClient::RetryBatchOnStaleRoute(
         }
     }
     if (failed_keys.empty()) {
-        return;
+        return false;
     }
 
     // 迁移窗口轻量退避（仅含 MIGRATING 时）：给 slot import/OpLog replay
@@ -1036,16 +1103,16 @@ void MasterClient::RetryBatchOnStaleRoute(
     SpDiag::PerfPoint pt_retry(PerfKey::CVM_ROUTE_STALE_RETRY,
                                SpDiag::PerfLevel::KEY_MODULE);
     pt_retry.Start();
-    if (RefreshSubmasterRouting() != ErrorCode::OK) {
-        // 刷新失败（etcd 瞬态）：保持首轮错误；后台 5s 路由刷新线程兜底。
+    if (RefreshSubmasterRouting(RouteRevision()) != ErrorCode::OK) {
+        // Keep the original errors while the route watch recovers.
         pt_retry.End(-1);
-        return;
+        return true;
     }
     auto groups = GroupKeysBySubmaster(failed_keys, tenant_id);
     bool all_ok = true;
     for (auto& [submaster, local_indices] : groups) {
         if (submaster.empty()) {
-            // 刷新后仍无 owner（rank 空缺/整段迁移中）：保持原终态错误。
+            // 刷新后仍无 owner（partition 空缺/整段迁移中）：保持原终态错误。
             all_ok = false;
             continue;
         }
@@ -1062,6 +1129,7 @@ void MasterClient::RetryBatchOnStaleRoute(
         }
     }
     pt_retry.End(all_ok ? 0 : -1);
+    return true;
 }
 
 MasterClient::~MasterClient() {
@@ -1222,37 +1290,244 @@ ErrorCode MasterClient::LoadRoutingFromEtcd(
         return err;
     }
 
-    err = partition_router_.LoadFromEtcdSnapshot(cluster_namespace);
-    if (err != ErrorCode::OK) {
-        LOG(WARNING) << "Failed to load partition routing snapshot from etcd "
-                     << "(namespace=" << cluster_namespace << "): " << err;
-        return err;
-    }
+    bool enable_cvm_policy = false;
     {
         std::lock_guard<std::mutex> lock(routing_config_mutex_);
-        routing_cluster_namespace_ = cluster_namespace;
+        if (routing_cluster_namespace_.empty()) {
+            // A routed client can use the next route revision on its next RPC.
+            // Do not strand its caller retrying the failed destination's pool.
+            const auto config = detail::MakeMasterRpcClientPoolConfig(true);
+            client_accessor_.SetConfig(config);
+            targeted_accessor_.SetConfig(config);
+            enable_cvm_policy = true;
+        }
+        if (routing_cluster_namespace_ != cluster_namespace) {
+            partition_router_.Clear();
+            route_revision_ = 0;
+            route_last_installed_ = {};
+            route_next_rejection_log_ = {};
+            route_rejections_ = 0;
+            routing_cluster_namespace_ = cluster_namespace;
+            ++routing_config_generation_;
+        }
     }
-    LOG(INFO) << "Loaded partition routing from etcd: namespace="
-              << cluster_namespace << " entries=" << partition_router_.Size();
+    if (enable_cvm_policy) EnableHaConnectionPolicy();
+    EtcdRevisionId read_revision = 0;
+    return ReloadRouteTable(false, read_revision);
+}
+
+std::string MasterClient::RoutingNamespace() const {
+    std::lock_guard<std::mutex> lock(routing_config_mutex_);
+    return routing_cluster_namespace_;
+}
+
+EtcdRevisionId MasterClient::RouteRevision() const {
+    std::lock_guard<std::mutex> lock(routing_config_mutex_);
+    return route_revision_;
+}
+
+ErrorCode MasterClient::ApplyRouteTable(std::string_view value,
+                                        EtcdRevisionId revision) {
+    std::string ns;
+    uint64_t generation = 0;
+    {
+        std::lock_guard<std::mutex> lock(routing_config_mutex_);
+        ns = routing_cluster_namespace_;
+        generation = routing_config_generation_;
+    }
+    return ApplyRouteTableForNamespace(value, revision, ns, generation);
+}
+
+ErrorCode MasterClient::ApplyRouteTableForNamespace(
+    std::string_view value, EtcdRevisionId revision, const std::string& ns,
+    uint64_t generation) {
+    auto record_rejection = [&](ErrorCode error) {
+        // Caller holds routing_config_mutex_ and has checked the namespace.
+        const auto now = std::chrono::steady_clock::now();
+        ++route_rejections_;
+        if (now >= route_next_rejection_log_) {
+            const auto age_ms = route_last_installed_ ==
+                                        std::chrono::steady_clock::time_point{}
+                                    ? -1
+                                    : std::chrono::duration_cast<
+                                          std::chrono::milliseconds>(
+                                          now - route_last_installed_)
+                                          .count();
+            LOG(WARNING) << "event=route_table_rejected namespace=" << ns
+                         << " revision=" << revision
+                         << " installed_revision=" << route_revision_
+                         << " last_success_age_ms=" << age_ms
+                         << " failures=" << route_rejections_
+                         << " error=" << error;
+            route_next_rejection_log_ = now + std::chrono::seconds(60);
+        }
+        return error;
+    };
+    auto reject_candidate = [&](ErrorCode error) {
+        std::lock_guard lock(routing_config_mutex_);
+        if (routing_config_generation_ != generation)
+            return ErrorCode::STALE_ROUTE;
+        if (!cvm::ShouldAcceptRouteRevision(route_revision_, revision))
+            return ErrorCode::OK;
+        return record_rejection(error);
+    };
+    bool legacy = false;
+    bool has_installed_layout = false;
+    {
+        std::lock_guard<std::mutex> lock(routing_config_mutex_);
+        if (routing_config_generation_ != generation) return ErrorCode::STALE_ROUTE;
+        if (!cvm::ShouldAcceptRouteRevision(route_revision_, revision))
+            return ErrorCode::OK;
+        legacy = partition_router_.UsesLegacyLayout();
+        has_installed_layout = route_revision_ != 0 || legacy;
+    }
+    cvm::RouteTable table;
+    const auto err = cvm::EtcdViewStore::DeserializeRouteTable(
+        std::string(value), table, cvm::LegacySubmasterLayoutEnabled());
+    if (err != ErrorCode::OK) {
+        return reject_candidate(err);
+    }
+    if ((has_installed_layout && legacy == table.fixed_partitions()) ||
+        (table.fixed_partitions() && !cvm::IsCompleteFixedRouteTable(table))) {
+        return reject_candidate(ErrorCode::INVALID_VERSION);
+    }
+    if (!table.fixed_partitions() && !legacy) {
+        if (ns.empty()) return reject_candidate(ErrorCode::INVALID_VERSION);
+        cvm::PartitionLayout layout;
+        ViewVersionId layout_revision = 0;
+        const auto load = cvm::EtcdViewStore::LoadClusterMeta(
+            ns, layout, layout_revision);
+        if (load != ErrorCode::OK) return reject_candidate(load);
+        if (layout.fixed_partitions() ||
+            layout.assignment_count() != table.partition_count ||
+            layout.legacy_hash_partition_count !=
+                table.legacy_hash_partition_count) {
+            return reject_candidate(ErrorCode::INVALID_VERSION);
+        }
+    }
+    std::lock_guard<std::mutex> lock(routing_config_mutex_);
+    if (routing_config_generation_ != generation) return ErrorCode::STALE_ROUTE;
+    if (!cvm::ShouldAcceptRouteRevision(route_revision_, revision))
+        return ErrorCode::OK;
+    const bool installed_legacy = partition_router_.UsesLegacyLayout();
+    if ((route_revision_ != 0 || installed_legacy) &&
+        installed_legacy == table.fixed_partitions()) {
+        return record_rejection(ErrorCode::INVALID_VERSION);
+    }
+    const auto install = partition_router_.LoadRouteTable(table);
+    if (install != ErrorCode::OK) return record_rejection(install);
+    if (route_rejections_ != 0) {
+        LOG(INFO) << "event=route_table_recovered namespace=" << ns
+                  << " revision=" << revision
+                  << " previous_failures=" << route_rejections_;
+        route_rejections_ = 0;
+        route_next_rejection_log_ = {};
+    }
+    route_revision_ = revision;
+    route_last_installed_ = std::chrono::steady_clock::now();
+    routing_changed_.notify_all();
     return ErrorCode::OK;
 }
 
-ErrorCode MasterClient::RefreshSubmasterRouting() {
-    std::string cluster_namespace;
+ErrorCode MasterClient::ReloadRouteTable(bool serializable,
+                                         EtcdRevisionId& read_revision) {
+    return ReloadRouteTableForRevision(serializable, read_revision, std::nullopt);
+}
+
+ErrorCode MasterClient::ReloadRouteTableForRevision(
+    bool serializable, EtcdRevisionId& read_revision,
+    std::optional<EtcdRevisionId> rejected_revision) {
+    std::string ns;
+    uint64_t generation = 0;
     {
         std::lock_guard<std::mutex> lock(routing_config_mutex_);
-        cluster_namespace = routing_cluster_namespace_;
+        ns = routing_cluster_namespace_;
+        generation = routing_config_generation_;
     }
-    if (cluster_namespace.empty()) {
-        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    if (ns.empty()) return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    struct RouteRead {
+        std::mutex mutex;
+        std::chrono::steady_clock::time_point next_read;
+        std::chrono::steady_clock::time_point next_forced_read;
+        std::optional<EtcdRevisionId> last_forced_revision;
+        EtcdRevisionId mod_revision{0};
+        EtcdRevisionId read_revision{0};
+        ErrorCode error{ErrorCode::ETCD_OPERATION_ERROR};
+        std::string value;
+    };
+    static std::mutex reads_mutex;
+    static std::map<std::string, std::shared_ptr<RouteRead>> reads;
+    std::shared_ptr<RouteRead> read;
+    {
+        std::lock_guard<std::mutex> lock(reads_mutex);
+        auto& entry = reads[ns];
+        if (!entry) {
+            entry = std::make_shared<RouteRead>();
+        }
+        read = entry;
     }
-    return partition_router_.LoadFromEtcdSnapshot(cluster_namespace);
+    ErrorCode error;
+    EtcdRevisionId mod_revision = 0;
+    std::string value;
+    {
+        std::lock_guard<std::mutex> lock(read->mutex);
+        const auto now = std::chrono::steady_clock::now();
+        const bool forced = rejected_revision &&
+            (read->error != ErrorCode::OK || read->mod_revision <= *rejected_revision) &&
+            (read->last_forced_revision != rejected_revision ||
+             now >= read->next_forced_read);
+        if (forced || (!serializable && !rejected_revision) ||
+            now >= read->next_read) {
+            read->error = EtcdHelper::GetRevisioned(
+                cvm::RouteTableKey(ns), serializable && !forced, read->value,
+                read->mod_revision, read->read_revision);
+            const bool transient = read->error != ErrorCode::OK &&
+                                   read->error != ErrorCode::ETCD_KEY_NOT_EXIST;
+            read->next_read = now + (transient ? std::chrono::milliseconds(500)
+                                              : std::chrono::milliseconds(10000));
+            if (forced) {
+                read->last_forced_revision = rejected_revision;
+                read->next_forced_read = now + std::chrono::seconds(1);
+            }
+        }
+        read_revision = read->read_revision;
+        error = read->error;
+        mod_revision = read->mod_revision;
+        value = read->value;
+    }
+    if (error == ErrorCode::OK) {
+        return ApplyRouteTableForNamespace(value, mod_revision, ns, generation);
+    }
+    if (error == ErrorCode::ETCD_KEY_NOT_EXIST &&
+        cvm::LegacySubmasterLayoutEnabled()) {
+        std::lock_guard<std::mutex> lock(routing_config_mutex_);
+        if (route_revision_ == 0 && routing_config_generation_ == generation) {
+            return partition_router_.LoadLegacyRouteFallback(ns);
+        }
+    }
+    return error;
+}
+
+ErrorCode MasterClient::RefreshSubmasterRouting(EtcdRevisionId previous) {
+    {
+        std::unique_lock<std::mutex> lock(routing_config_mutex_);
+        if (routing_cluster_namespace_.empty()) {
+            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        }
+        if (routing_changed_.wait_for(
+                lock, std::chrono::milliseconds(200),
+                [&] { return route_revision_ > previous; })) {
+            return ErrorCode::OK;
+        }
+    }
+    EtcdRevisionId read_revision = 0;
+    return ReloadRouteTableForRevision(false, read_revision, previous);
 }
 
 std::optional<std::string> MasterClient::ResolveSubmaster(
     const std::string& key) const {
-    const uint16_t slot = partition::KvHashMap::Compute(tenant_id_, key);
-    auto submaster = partition_router_.ResolveSubmaster(slot);
+    uint16_t slot = 0;
+    auto submaster = partition_router_.Route(tenant_id_, key, &slot);
     if (submaster) {
         if (mooncake::logging::ShouldSampleHiFreqLog(
                 mooncake::logging::CurrentTraceId()) &&
@@ -1276,48 +1551,72 @@ std::optional<std::string> MasterClient::ResolveSubmasterFor(
         return std::nullopt;
     }
     const TenantId tenant(tenant_id);
-    return partition_router_.ResolveSubmasterQuiet(
-        partition::KvHashMap::Compute(tenant, key));
+    return partition_router_.Route(tenant, key);
 }
 
-void MasterClient::SwitchToSubmasterByAddress(const std::string& address) {
-    client_accessor_.GetOrCreateClientPool(address);
+tl::expected<MasterClient::RoutedTarget, ErrorCode>
+MasterClient::ResolveRoutedTarget(const std::string& tenant_id,
+                                  const std::string& key) {
+    std::optional<std::string> address;
+    EtcdRevisionId revision = 0;
+    uint64_t generation = 0;
+    bool verify_version = false;
+    {
+        std::lock_guard<std::mutex> lock(routing_config_mutex_);
+        revision = route_revision_;
+        generation = routing_config_generation_;
+        if (partition_router_.Size() != 0) {
+            address = partition_router_.Route(TenantId(tenant_id), key);
+            if (!address) return tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED);
+            verify_version = revision > 0 && !partition_router_.UsesLegacyLayout();
+        }
+    }
+    auto pool = address ? targeted_accessor_.GetOrCreateClientPool(*address)
+                        : client_accessor_.GetClientPool();
+    if (!pool) return tl::make_unexpected(ErrorCode::RPC_FAIL);
+    return RoutedTarget{std::move(pool), revision,
+                        verify_version ? std::move(*address) : std::string{},
+                        generation};
 }
 
-ErrorCode MasterClient::SwitchToSubmaster(const std::string& tenant_id,
-                                          const std::string& key) {
-    // 路由打点（读写共键）：status 0=hit 切换(含建连) / 2=miss 失败。
-    // 单 master 表空路径不激活（未 Start 的点析构干净），避免零流量稀释；
-    // miss 率 = badCount/tickCount，延迟分布即多 submaster 路由开销
-    // （含 GetOrCreateClientPool 新 submaster 首次建连成本）。
-    SpDiag::PerfPoint pt_switch(PerfKey::CVM_ROUTE_SWITCH,
-                                SpDiag::PerfLevel::KEY_MODULE);
-    // Routing not loaded (single-master mode): keep the current connection so
-    // existing behavior is preserved. Check Size() before ResolveSubmaster to
-    // avoid its per-miss WARNING log firing on every single-key request.
-    if (partition_router_.Size() == 0) {
-        return ErrorCode::OK;
+ErrorCode MasterClient::CheckRoutedTargetVersion(const RoutedTarget& target) {
+    if (target.address.empty()) return ErrorCode::OK;
+    std::shared_ptr<RoutedVersionCheck> check;
+    {
+        std::lock_guard lock(routed_version_mutex_);
+        auto& entry = routed_versions_[target.address];
+        if (!entry) entry = std::make_shared<RoutedVersionCheck>();
+        check = entry;
     }
-    pt_switch.Start();
-
-    const TenantId tenant(tenant_id);
-    const uint16_t slot = partition::KvHashMap::Compute(tenant, key);
-    auto submaster = partition_router_.ResolveSubmaster(slot);
-    if (!submaster) {
-        LOG(WARNING) << "SwitchToSubmaster miss: tenant=" << tenant_id
-                     << " key=" << key << " slot=" << slot
-                     << " (slot has no owner in routing table)";
-        pt_switch.End(2);
-        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    std::lock_guard lock(check->mutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (check->routing_generation == target.routing_generation &&
+        check->revision == target.revision && now < check->valid_until) {
+        return check->result;
     }
 
-    SwitchToSubmasterByAddress(*submaster);
-    // 每次单 key RPC 一条：随 QPS 刷屏，降为 MC_VLOG(1)。
-    // 命中延迟分布已由 CVM_ROUTE_SWITCH 打点覆盖，日志仅调试用。
-    MC_VLOG(1) << "SwitchToSubmaster: tenant=" << tenant_id << " key=" << key
-               << " slot=" << slot << " -> submaster=" << *submaster;
-    pt_switch.End(0);
-    return ErrorCode::OK;
+    const auto server =
+        invoke_rpc_with_client_pool<&WrappedMasterService::ServiceReady,
+                                    std::string>(target.pool);
+    auto result = server ? ErrorCode::OK : server.error();
+    if (server && server.value() != GetMooncakeStoreVersion()) {
+        result = ErrorCode::INVALID_VERSION;
+        LOG_EVERY_N(WARNING, 60) << "event=routed_master_version_mismatch"
+                                 << " address=" << target.address
+                                 << " revision=" << target.revision
+                                 << " server=" << server.value()
+                                 << " client=" << GetMooncakeStoreVersion();
+    }
+    check->routing_generation = target.routing_generation;
+    check->revision = target.revision;
+    check->result = result;
+    // The table carries an owner address, but no owner registration revision.
+    // Bound reuse even when the address restarts without a route change.
+    check->valid_until = std::chrono::steady_clock::now() +
+                         (result == ErrorCode::OK
+                              ? std::chrono::milliseconds(30000)
+                              : std::chrono::milliseconds(500));
+    return result;
 }
 
 tl::expected<std::string, ErrorCode> MasterClient::ResolveVSegmentSubmaster(
@@ -1332,27 +1631,31 @@ tl::expected<std::string, ErrorCode> MasterClient::ResolveVSegmentSubmaster(
     // also occurs during startup and failed refreshes.
     if (cluster_namespace.empty()) return std::string{};
 
-    if (auto slot = ParsePartitionSlot(partition_id)) {
-        auto target = partition_router_.ResolveSubmaster(*slot);
-        if (!target) {
+    const bool legacy = partition_router_.UsesLegacyLayout();
+    const auto id =
+        ParsePartitionId(partition_id, legacy ? cvm::LegacyPartitionCount()
+                                              : cvm::kPartitionCount);
+    if (!id) {
+        if (!legacy) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        partition::PartitionRoute route;
+        ViewVersionId version = 0;
+        const auto error = cvm::EtcdViewStore::LoadPartitionRoute(
+            cluster_namespace, partition_id, route, version);
+        if (error != ErrorCode::OK) return tl::make_unexpected(error);
+        if (route.partition_id.partition_id != partition_id ||
+            route.owner_submaster_id.empty() ||
+            route.state !=
+                static_cast<int32_t>(partition::PartitionState::kActive)) {
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
-        return *target;
+        return route.owner_submaster_id;
     }
-
-    partition::PartitionRoute route;
-    ViewVersionId version = 0;
-    auto error = cvm::EtcdViewStore::LoadPartitionRoute(
-        cluster_namespace, partition_id, route, version);
-    if (error != ErrorCode::OK) return tl::make_unexpected(error);
-    if (route.partition_id.partition_id != partition_id ||
-        route.owner_submaster_id.empty() ||
-        route.state !=
-            static_cast<int32_t>(partition::PartitionState::kActive)) {
+    const auto target = partition_router_.ResolveSubmaster(*id);
+    if (!target) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    return route.owner_submaster_id;
+    return *target;
 }
 
 std::map<std::string, std::vector<size_t>> MasterClient::GroupKeysBySubmaster(
@@ -1368,8 +1671,7 @@ std::map<std::string, std::vector<size_t>> MasterClient::GroupKeysBySubmaster(
     const TenantId tenant(tenant_id);
     bool has_miss = false;
     for (size_t i = 0; i < keys.size(); ++i) {
-        const uint16_t slot = partition::KvHashMap::Compute(tenant, keys[i]);
-        auto submaster = partition_router_.ResolveSubmaster(slot);
+        auto submaster = partition_router_.Route(tenant, keys[i]);
         if (!submaster) has_miss = true;
         groups[submaster.value_or("")].push_back(i);
     }
@@ -1400,15 +1702,15 @@ tl::expected<bool, ErrorCode> MasterClient::ExistKey(
     ScopedVLogTimer timer(1, "MasterClient::ExistKey");
     timer.LogRequest("object_key=", object_key);
 
-    ErrorCode switch_err = SwitchToSubmaster(tenant_id_.value(), object_key);
-    if (switch_err != ErrorCode::OK) {
-        timer.LogResponse("error_code=", switch_err);
-        return tl::make_unexpected(switch_err);
+    const auto target = ResolveRoutedTarget(tenant_id_.value(), object_key);
+    if (!target) {
+        timer.LogResponse("error_code=", target.error());
+        return tl::make_unexpected(target.error());
     }
 
     auto result =
         InvokeRoutedWithSlotRetry<&WrappedMasterService::ExistKey, bool>(
-            /*timing=*/nullptr, tenant_id_.value(), object_key,
+            *target, /*timing=*/nullptr, tenant_id_.value(), object_key,
             /*rpc_stat_key=*/0, object_key, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
@@ -1430,7 +1732,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchExistKey(
 
     std::vector<tl::expected<bool, ErrorCode>> results(
         object_keys.size(),
-        tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
     auto groups = GroupKeysBySubmaster(object_keys, tenant_id_.value());
     for (auto& [submaster, indices] : groups) {
@@ -1439,7 +1741,6 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchExistKey(
                          << " key(s) have no submaster, marked unavailable";
             continue;
         }
-        SwitchToSubmasterByAddress(submaster);
 
         std::vector<std::string> group_keys;
         group_keys.reserve(indices.size());
@@ -1448,8 +1749,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchExistKey(
         }
 
         auto group_result =
-            invoke_batch_rpc<&WrappedMasterService::BatchExistKey, bool>(
-                group_keys.size(), group_keys, tenant_id_.value());
+            invoke_batch_rpc_at<&WrappedMasterService::BatchExistKey, bool>(submaster, group_keys.size(), group_keys, tenant_id_.value());
         for (size_t j = 0; j < indices.size(); ++j) {
             results[indices[j]] = std::move(group_result[j]);
         }
@@ -1462,10 +1762,8 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchExistKey(
         [this, &results, tid = tenant_id_.value()](
             const std::string& submaster, std::vector<std::string> group_keys,
             const std::vector<size_t>& group_orig) {
-            SwitchToSubmasterByAddress(submaster);
             auto group_result =
-                invoke_batch_rpc<&WrappedMasterService::BatchExistKey, bool>(
-                    group_keys.size(), group_keys, tid);
+                invoke_batch_rpc_at<&WrappedMasterService::BatchExistKey, bool>(submaster, group_keys.size(), group_keys, tid);
             if (group_result.size() != group_orig.size()) {
                 return false;
             }
@@ -1488,8 +1786,11 @@ tl::expected<bool, ErrorCode> MasterClient::ProbeKey(
     ScopedVLogTimer timer(1, "MasterClient::ProbeKey");
     timer.LogRequest("object_key=", object_key);
 
-    auto result = invoke_rpc<&WrappedMasterService::ProbeKey, bool>(
-        object_key, tenant_id_.value());
+    const auto target = ResolveRoutedTarget(tenant_id_.value(), object_key);
+    if (!target) return tl::make_unexpected(target.error());
+    auto result = InvokeRoutedWithSlotRetry<&WrappedMasterService::ProbeKey, bool>(
+        *target, nullptr, tenant_id_.value(), object_key, 0, object_key,
+        tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
 }
@@ -1500,10 +1801,31 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchProbeKey(
     ScopedVLogTimer timer(1, "MasterClient::BatchProbeKey");
     timer.LogRequest("keys_count=", object_keys.size());
 
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchProbeKey, bool>(
-        object_keys.size(), policy, object_keys, tenant_id_.value());
-    timer.LogResponse("result=", result.size(), " keys");
-    return result;
+    if (partition_router_.Size() == 0) {
+        return invoke_batch_rpc<&WrappedMasterService::BatchProbeKey, bool>(
+            object_keys.size(), policy, object_keys, tenant_id_.value());
+    }
+    const auto groups = GroupKeysBySubmaster(object_keys, tenant_id_.value());
+    if (groups.size() > 1 && policy.lease_mode != ProbeLeaseMode::None) {
+        // LastHitOnly is one ordered decision across the entire request.
+        return std::vector<tl::expected<bool, ErrorCode>>(
+            object_keys.size(), tl::make_unexpected(ErrorCode::NOT_SUPPORTED));
+    }
+    std::vector<tl::expected<bool, ErrorCode>> results(
+        object_keys.size(), tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
+    for (const auto& [address, indices] : groups) {
+        if (address.empty()) continue;
+        std::vector<std::string> keys;
+        keys.reserve(indices.size());
+        for (const auto index : indices) keys.push_back(object_keys[index]);
+        auto response =
+            invoke_batch_rpc_at<&WrappedMasterService::BatchProbeKey, bool>(
+                address, keys.size(), policy, keys, tenant_id_.value());
+        for (size_t i = 0; i < indices.size(); ++i)
+            results[indices[i]] = std::move(response[i]);
+    }
+    timer.LogResponse("result=", results.size(), " keys");
+    return results;
 }
 
 tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>
@@ -1649,61 +1971,43 @@ tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
     int64_t switch_us = 0;
     RoutedCallTiming timing;
 
-    ErrorCode switch_err;
+    tl::expected<RoutedTarget, ErrorCode> target;
     {
         SpDiag::PerfPoint pt_switch(PerfKey::QUERY_ROUTE_SWITCH,
                                     SpDiag::PerfLevel::MODULE);
         pt_switch.Start();
         const auto t_switch = std::chrono::steady_clock::now();
-        switch_err = SwitchToSubmaster(tenant_id, object_key);
+        target = ResolveRoutedTarget(tenant_id, object_key);
         switch_us = std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - t_switch)
                         .count();
-        pt_switch.End(switch_err == ErrorCode::OK ? 0 : -1);
+        pt_switch.End(target ? 0 : -1);
     }
-    if (switch_err != ErrorCode::OK) {
-        // Route failure still contributes its window to the request's query
-        // sub-segments (the main line emits on failure).
+    if (!target) {
         AccumulateQueryTiming(g_request_timing, switch_us, 0, 0, 0);
-        timer.LogResponse("error_code=", switch_err);
+        timer.LogResponse("error_code=", target.error());
         pt_total.End(-1);
-        if (breakdown_log)
-            MC_LOG(INFO)
-                << "query_rpc_breakdown key[" << object_key << "] switch_us["
-                << switch_us << "] rpc_first_us[0]"
-                << "] total_us["
-                << std::chrono::duration_cast<std::chrono::microseconds>(
-                       std::chrono::steady_clock::now() - t0)
-                       .count()
-                << "] retry_count[0] backoff_count[0] status[switch_fail_"
-                << static_cast<int>(switch_err) << "]";
-        return tl::make_unexpected(switch_err);
+        return tl::make_unexpected(target.error());
     }
 
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
     auto result =
         InvokeRoutedWithSlotRetry<&WrappedMasterService::GetReplicaList,
                                   GetReplicaListResponse>(
-            &timing, tenant_id, object_key,
+            *target, &timing, tenant_id, object_key,
             /*rpc_stat_key=*/static_cast<uint32_t>(PerfKey::QUERY_RPC_CALL),
             object_key, tenant_id, trace_id, client_id_);
     timer.LogResponseExpected(result);
-    // Accumulate into the request stash (Client::Query may re-route and call
-    // this twice, and InvokeRoutedWithSlotRetry may retry internally).
     const int64_t query_retry_us = timing.route_refresh_us +
-                                   timing.retry_switch_us + timing.rpc_retry_us +
-                                   timing.backoff_us;
+                                   timing.retry_switch_us +
+                                   timing.rpc_retry_us + timing.backoff_us;
     AccumulateQueryTiming(g_request_timing, switch_us, timing.rpc_first_us,
                           query_retry_us,
                           timing.retry_count + timing.backoff_count);
 
-    if (breakdown_log) {
+    if (breakdown_log && result) {
         const char* status = "ok";
-        if (!result && timing.backoff_count > 0) {
-            status = "backoff_exhausted";
-        } else if (!result) {
-            status = "rpc_fail";
-        } else if (timing.retry_count > 0) {
+        if (timing.retry_count > 0) {
             status = "retry_ok";
         } else if (timing.backoff_count > 0) {
             status = "backoff_ok";
@@ -1759,7 +2063,7 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
 
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>> results(
         object_keys.size(),
-        tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
     auto us_since = [](auto begin) -> int64_t {
         return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1775,13 +2079,8 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
     route_us += us_since(t_group);
     for (auto& [submaster, indices] : groups) {
         if (submaster.empty()) {
-            LOG(WARNING) << "BatchGetReplicaList: " << indices.size()
-                         << " key(s) have no submaster, marked unavailable";
             continue;
         }
-        const auto t_switch = std::chrono::steady_clock::now();
-        SwitchToSubmasterByAddress(submaster);
-        route_us += us_since(t_switch);
 
         std::vector<std::string> group_keys;
         group_keys.reserve(indices.size());
@@ -1791,9 +2090,10 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
 
         const auto t_rpc = std::chrono::steady_clock::now();
         auto group_result =
-            invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaList,
-                             GetReplicaListResponse>(
-                group_keys.size(), group_keys, tenant_id, trace_id, client_id_);
+            invoke_batch_rpc_at<&WrappedMasterService::BatchGetReplicaList,
+                                GetReplicaListResponse>(
+                submaster, group_keys.size(), group_keys, tenant_id, trace_id,
+                client_id_);
         rpc_us += us_since(t_rpc);
         for (size_t j = 0; j < indices.size(); ++j) {
             results[indices[j]] = std::move(group_result[j]);
@@ -1803,15 +2103,14 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
     // 路由自愈：STALE_ROUTE/SLOT_NOT_OWNED/SLOT_MIGRATING/无 owner 的
     // 失败子集刷新路由后重发一次（有界）；仍失败保持终态错误。
     const auto t_retry = std::chrono::steady_clock::now();
-    RetryBatchOnStaleRoute<GetReplicaListResponse>(
+    const bool retried = RetryBatchOnStaleRoute<GetReplicaListResponse>(
         tenant_id, object_keys, results,
         [this, &results, tenant_id, trace_id](
             const std::string& submaster, std::vector<std::string> group_keys,
             const std::vector<size_t>& group_orig) {
-            SwitchToSubmasterByAddress(submaster);
             auto group_result =
-                invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaList,
-                                 GetReplicaListResponse>(group_keys.size(),
+                invoke_batch_rpc_at<&WrappedMasterService::BatchGetReplicaList,
+                                 GetReplicaListResponse>(submaster, group_keys.size(),
                                                          group_keys, tenant_id,
                                                          trace_id, client_id_);
             if (group_result.size() != group_orig.size()) {
@@ -1826,9 +2125,8 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
             }
             return all_ok;
         });
-    const int64_t retry_us = us_since(t_retry);
-    AccumulateQueryTiming(g_request_timing, route_us, rpc_us, retry_us,
-                          retry_us > 0 ? 1 : 0);
+    AccumulateQueryTiming(g_request_timing, route_us, rpc_us,
+                          retried ? us_since(t_retry) : 0, retried ? 1 : 0);
 
     timer.LogResponse("result=", results.size(), " operations");
     return results;
@@ -1879,10 +2177,10 @@ MasterClient::PutStart(const std::string& key,
     ScopedVLogTimer timer(1, "MasterClient::PutStart");
     timer.LogRequest("key=", key, ", slice_count=", slice_lengths.size());
 
-    ErrorCode switch_err = SwitchToSubmaster(tenant_id_.value(), key);
-    if (switch_err != ErrorCode::OK) {
-        timer.LogResponse("error_code=", switch_err);
-        return tl::make_unexpected(switch_err);
+    const auto target = ResolveRoutedTarget(tenant_id_.value(), key);
+    if (!target) {
+        timer.LogResponse("error_code=", target.error());
+        return tl::make_unexpected(target.error());
     }
 
     uint64_t total_slice_length = 0;
@@ -1893,7 +2191,7 @@ MasterClient::PutStart(const std::string& key,
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
     auto result = InvokeRoutedWithSlotRetry<&WrappedMasterService::PutStart,
                                             PutStartResult>(
-        /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
+        *target, /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
         client_id_, key, total_slice_length, config, tenant_id_.value(),
         trace_id);
     timer.LogResponseExpected(result);
@@ -1932,7 +2230,7 @@ MasterClient::BatchPutStart(
 
     std::vector<tl::expected<PutStartResult, ErrorCode>> results(
         keys.size(),
-        tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
     auto groups = GroupKeysBySubmaster(keys, tenant_id_.value());
     for (auto& [submaster, indices] : groups) {
@@ -1941,7 +2239,6 @@ MasterClient::BatchPutStart(
                          << " key(s) have no submaster, marked unavailable";
             continue;
         }
-        SwitchToSubmasterByAddress(submaster);
 
         std::vector<std::string> group_keys;
         std::vector<uint64_t> group_total_slice_lengths;
@@ -1953,8 +2250,8 @@ MasterClient::BatchPutStart(
         }
 
         auto group_result =
-            invoke_batch_rpc<&WrappedMasterService::BatchPutStart,
-                             PutStartResult>(group_keys.size(), client_id_,
+            invoke_batch_rpc_at<&WrappedMasterService::BatchPutStart,
+                             PutStartResult>(submaster, group_keys.size(), client_id_,
                                              group_keys,
                                              group_total_slice_lengths, config,
                                              tenant_id_.value(), trace_id);
@@ -1971,16 +2268,14 @@ MasterClient::BatchPutStart(
         [this, &results, &config, &total_slice_lengths, trace_id](
             const std::string& submaster, std::vector<std::string> group_keys,
             const std::vector<size_t>& group_orig) {
-            SwitchToSubmasterByAddress(submaster);
             std::vector<uint64_t> group_total_slice_lengths;
             group_total_slice_lengths.reserve(group_orig.size());
             for (size_t idx : group_orig) {
                 group_total_slice_lengths.push_back(total_slice_lengths[idx]);
             }
             auto group_result =
-                invoke_batch_rpc<&WrappedMasterService::BatchPutStart,
-                                 PutStartResult>(
-                    group_keys.size(), client_id_, group_keys,
+                invoke_batch_rpc_at<&WrappedMasterService::BatchPutStart,
+                                 PutStartResult>(submaster, group_keys.size(), client_id_, group_keys,
                     group_total_slice_lengths, config, tenant_id_.value(),
                     trace_id);
             if (group_result.size() != group_orig.size()) {
@@ -2006,17 +2301,16 @@ tl::expected<void, ErrorCode> MasterClient::PutEnd(
     ScopedVLogTimer timer(1, "MasterClient::PutEnd");
     timer.LogRequest("key=", object_meta.key);
 
-    ErrorCode switch_err =
-        SwitchToSubmaster(tenant_id_.value(), object_meta.key);
-    if (switch_err != ErrorCode::OK) {
-        timer.LogResponse("error_code=", switch_err);
-        return tl::make_unexpected(switch_err);
+    const auto target = ResolveRoutedTarget(tenant_id_.value(), object_meta.key);
+    if (!target) {
+        timer.LogResponse("error_code=", target.error());
+        return tl::make_unexpected(target.error());
     }
 
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
     auto result =
         InvokeRoutedWithSlotRetry<&WrappedMasterService::PutEnd, void>(
-            /*timing=*/nullptr, tenant_id_.value(), object_meta.key,
+            *target, /*timing=*/nullptr, tenant_id_.value(), object_meta.key,
             /*rpc_stat_key=*/0, client_id_, object_meta, replica_type,
             tenant_id_.value(), trace_id, operation_id);
     timer.LogResponseExpected(result);
@@ -2042,7 +2336,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutEnd(
 
     std::vector<tl::expected<void, ErrorCode>> results(
         object_metas.size(),
-        tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
     std::vector<std::string> keys;
     keys.reserve(object_metas.size());
@@ -2057,7 +2351,6 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutEnd(
                          << " key(s) have no submaster, marked unavailable";
             continue;
         }
-        SwitchToSubmasterByAddress(submaster);
 
         std::vector<ObjectMeta> group_object_metas;
         group_object_metas.reserve(indices.size());
@@ -2066,8 +2359,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutEnd(
         }
 
         auto group_result =
-            invoke_batch_rpc<&WrappedMasterService::BatchPutEnd, void>(
-                group_object_metas.size(), client_id_, group_object_metas,
+            invoke_batch_rpc_at<&WrappedMasterService::BatchPutEnd, void>(submaster, group_object_metas.size(), client_id_, group_object_metas,
                 replica_type, tenant_id_.value(), trace_id);
         for (size_t j = 0; j < indices.size(); ++j) {
             results[indices[j]] = std::move(group_result[j]);
@@ -2081,15 +2373,13 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutEnd(
         [this, &results, &object_metas, replica_type, trace_id](
             const std::string& submaster, std::vector<std::string> group_keys,
             const std::vector<size_t>& group_orig) {
-            SwitchToSubmasterByAddress(submaster);
             std::vector<ObjectMeta> group_object_metas;
             group_object_metas.reserve(group_orig.size());
             for (size_t idx : group_orig) {
                 group_object_metas.push_back(object_metas[idx]);
             }
             auto group_result =
-                invoke_batch_rpc<&WrappedMasterService::BatchPutEnd, void>(
-                    group_object_metas.size(), client_id_, group_object_metas,
+                invoke_batch_rpc_at<&WrappedMasterService::BatchPutEnd, void>(submaster, group_object_metas.size(), client_id_, group_object_metas,
                     replica_type, tenant_id_.value(), trace_id);
             if (group_result.size() != group_orig.size()) {
                 return false;
@@ -2114,15 +2404,15 @@ tl::expected<void, ErrorCode> MasterClient::PutRevoke(
     ScopedVLogTimer timer(1, "MasterClient::PutRevoke");
     timer.LogRequest("key=", key);
 
-    ErrorCode switch_err = SwitchToSubmaster(tenant_id_.value(), key);
-    if (switch_err != ErrorCode::OK) {
-        timer.LogResponse("error_code=", switch_err);
-        return tl::make_unexpected(switch_err);
+    const auto target = ResolveRoutedTarget(tenant_id_.value(), key);
+    if (!target) {
+        timer.LogResponse("error_code=", target.error());
+        return tl::make_unexpected(target.error());
     }
 
     auto result =
         InvokeRoutedWithSlotRetry<&WrappedMasterService::PutRevoke, void>(
-            /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
+            *target, /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
             client_id_, key, replica_type, tenant_id_.value(), operation_id);
     timer.LogResponseExpected(result);
     return result;
@@ -2145,7 +2435,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(
 
     std::vector<tl::expected<void, ErrorCode>> results(
         keys.size(),
-        tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
     auto groups = GroupKeysBySubmaster(keys, tenant_id_.value());
     for (auto& [submaster, indices] : groups) {
@@ -2154,7 +2444,6 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(
                          << " key(s) have no submaster, marked unavailable";
             continue;
         }
-        SwitchToSubmasterByAddress(submaster);
 
         std::vector<std::string> group_keys;
         group_keys.reserve(indices.size());
@@ -2163,8 +2452,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(
         }
 
         auto group_result =
-            invoke_batch_rpc<&WrappedMasterService::BatchPutRevoke, void>(
-                group_keys.size(), client_id_, group_keys, replica_type,
+            invoke_batch_rpc_at<&WrappedMasterService::BatchPutRevoke, void>(submaster, group_keys.size(), client_id_, group_keys, replica_type,
                 tenant_id_.value());
         for (size_t j = 0; j < indices.size(); ++j) {
             results[indices[j]] = std::move(group_result[j]);
@@ -2178,10 +2466,8 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(
         [this, &results, replica_type](const std::string& submaster,
                                        std::vector<std::string> group_keys,
                                        const std::vector<size_t>& group_orig) {
-            SwitchToSubmasterByAddress(submaster);
             auto group_result =
-                invoke_batch_rpc<&WrappedMasterService::BatchPutRevoke, void>(
-                    group_keys.size(), client_id_, group_keys, replica_type,
+                invoke_batch_rpc_at<&WrappedMasterService::BatchPutRevoke, void>(submaster, group_keys.size(), client_id_, group_keys, replica_type,
                     tenant_id_.value());
             if (group_result.size() != group_orig.size()) {
                 return false;
@@ -2207,15 +2493,15 @@ tl::expected<PutStartResult, ErrorCode> MasterClient::UpsertStart(
     timer.LogRequest("key=", key, ", slice_count=", slice_lengths.size());
 
     const auto t_switch = std::chrono::steady_clock::now();
-    ErrorCode switch_err = SwitchToSubmaster(tenant_id_.value(), key);
+    const auto target = ResolveRoutedTarget(tenant_id_.value(), key);
     const int64_t switch_us =
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - t_switch)
             .count();
-    if (switch_err != ErrorCode::OK) {
+    if (!target) {
         AccumulateQueryTiming(g_request_timing, switch_us, 0, 0, 0);
-        timer.LogResponse("error_code=", switch_err);
-        return tl::make_unexpected(switch_err);
+        timer.LogResponse("error_code=", target.error());
+        return tl::make_unexpected(target.error());
     }
 
     uint64_t total_slice_length = 0;
@@ -2227,14 +2513,15 @@ tl::expected<PutStartResult, ErrorCode> MasterClient::UpsertStart(
     RoutedCallTiming timing;
     auto result = InvokeRoutedWithSlotRetry<&WrappedMasterService::UpsertStart,
                                             PutStartResult>(
-        &timing, tenant_id_.value(), key, /*rpc_stat_key=*/0, client_id_, key,
-        total_slice_length, config, tenant_id_.value(), trace_id);
+        *target, &timing, tenant_id_.value(), key, /*rpc_stat_key=*/0,
+        client_id_, key, total_slice_length, config, tenant_id_.value(),
+        trace_id);
     timer.LogResponseExpected(result);
     // The upsert "query" phase is the UpsertStart RPC: expose the same
     // route/rpc/retry sub-segments the read side reports.
     const int64_t query_retry_us = timing.route_refresh_us +
-                                   timing.retry_switch_us + timing.rpc_retry_us +
-                                   timing.backoff_us;
+                                   timing.retry_switch_us +
+                                   timing.rpc_retry_us + timing.backoff_us;
     AccumulateQueryTiming(g_request_timing, switch_us, timing.rpc_first_us,
                           query_retry_us,
                           timing.retry_count + timing.backoff_count);
@@ -2271,7 +2558,7 @@ MasterClient::BatchUpsertStart(
 
     std::vector<tl::expected<PutStartResult, ErrorCode>> results(
         keys.size(),
-        tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
     auto groups = GroupKeysBySubmaster(keys, tenant_id_.value());
     for (auto& [submaster, indices] : groups) {
@@ -2280,7 +2567,6 @@ MasterClient::BatchUpsertStart(
                          << " key(s) have no submaster, marked unavailable";
             continue;
         }
-        SwitchToSubmasterByAddress(submaster);
 
         std::vector<std::string> group_keys;
         std::vector<uint64_t> group_total_slice_lengths;
@@ -2292,9 +2578,8 @@ MasterClient::BatchUpsertStart(
         }
 
         auto group_result =
-            invoke_batch_rpc<&WrappedMasterService::BatchUpsertStart,
-                             PutStartResult>(
-                group_keys.size(), client_id_, group_keys,
+            invoke_batch_rpc_at<&WrappedMasterService::BatchUpsertStart,
+                             PutStartResult>(submaster, group_keys.size(), client_id_, group_keys,
                 group_total_slice_lengths, config, tenant_id_.value());
         for (size_t j = 0; j < indices.size(); ++j) {
             results[indices[j]] = std::move(group_result[j]);
@@ -2308,16 +2593,14 @@ MasterClient::BatchUpsertStart(
         [this, &results, &total_slice_lengths, &config](
             const std::string& submaster, std::vector<std::string> group_keys,
             const std::vector<size_t>& group_orig) {
-            SwitchToSubmasterByAddress(submaster);
             std::vector<uint64_t> group_total_slice_lengths;
             group_total_slice_lengths.reserve(group_orig.size());
             for (size_t idx : group_orig) {
                 group_total_slice_lengths.push_back(total_slice_lengths[idx]);
             }
             auto group_result =
-                invoke_batch_rpc<&WrappedMasterService::BatchUpsertStart,
-                                 PutStartResult>(
-                    group_keys.size(), client_id_, group_keys,
+                invoke_batch_rpc_at<&WrappedMasterService::BatchUpsertStart,
+                                 PutStartResult>(submaster, group_keys.size(), client_id_, group_keys,
                     group_total_slice_lengths, config, tenant_id_.value());
             if (group_result.size() != group_orig.size()) {
                 return false;
@@ -2342,17 +2625,16 @@ tl::expected<void, ErrorCode> MasterClient::UpsertEnd(
     ScopedVLogTimer timer(1, "MasterClient::UpsertEnd");
     timer.LogRequest("key=", object_meta.key);
 
-    ErrorCode switch_err =
-        SwitchToSubmaster(tenant_id_.value(), object_meta.key);
-    if (switch_err != ErrorCode::OK) {
-        timer.LogResponse("error_code=", switch_err);
-        return tl::make_unexpected(switch_err);
+    const auto target = ResolveRoutedTarget(tenant_id_.value(), object_meta.key);
+    if (!target) {
+        timer.LogResponse("error_code=", target.error());
+        return tl::make_unexpected(target.error());
     }
 
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
     auto result =
         InvokeRoutedWithSlotRetry<&WrappedMasterService::UpsertEnd, void>(
-            /*timing=*/nullptr, tenant_id_.value(), object_meta.key,
+            *target, /*timing=*/nullptr, tenant_id_.value(), object_meta.key,
             /*rpc_stat_key=*/0, client_id_, object_meta, replica_type,
             tenant_id_.value(), trace_id, operation_id);
     timer.LogResponseExpected(result);
@@ -2376,7 +2658,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertEnd(
 
     std::vector<tl::expected<void, ErrorCode>> results(
         object_metas.size(),
-        tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
     std::vector<std::string> keys;
     keys.reserve(object_metas.size());
@@ -2391,7 +2673,6 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertEnd(
                          << " key(s) have no submaster, marked unavailable";
             continue;
         }
-        SwitchToSubmasterByAddress(submaster);
 
         std::vector<ObjectMeta> group_object_metas;
         group_object_metas.reserve(indices.size());
@@ -2400,8 +2681,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertEnd(
         }
 
         auto group_result =
-            invoke_batch_rpc<&WrappedMasterService::BatchUpsertEnd, void>(
-                group_object_metas.size(), client_id_, group_object_metas,
+            invoke_batch_rpc_at<&WrappedMasterService::BatchUpsertEnd, void>(submaster, group_object_metas.size(), client_id_, group_object_metas,
                 tenant_id_.value());
         for (size_t j = 0; j < indices.size(); ++j) {
             results[indices[j]] = std::move(group_result[j]);
@@ -2415,15 +2695,13 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertEnd(
         [this, &results, &object_metas](const std::string& submaster,
                                         std::vector<std::string> group_keys,
                                         const std::vector<size_t>& group_orig) {
-            SwitchToSubmasterByAddress(submaster);
             std::vector<ObjectMeta> group_object_metas;
             group_object_metas.reserve(group_orig.size());
             for (size_t idx : group_orig) {
                 group_object_metas.push_back(object_metas[idx]);
             }
             auto group_result =
-                invoke_batch_rpc<&WrappedMasterService::BatchUpsertEnd, void>(
-                    group_object_metas.size(), client_id_, group_object_metas,
+                invoke_batch_rpc_at<&WrappedMasterService::BatchUpsertEnd, void>(submaster, group_object_metas.size(), client_id_, group_object_metas,
                     tenant_id_.value());
             if (group_result.size() != group_orig.size()) {
                 return false;
@@ -2448,16 +2726,16 @@ tl::expected<void, ErrorCode> MasterClient::UpsertRevoke(
     ScopedVLogTimer timer(1, "MasterClient::UpsertRevoke");
     timer.LogRequest("key=", key);
 
-    ErrorCode switch_err = SwitchToSubmaster(tenant_id_.value(), key);
-    if (switch_err != ErrorCode::OK) {
-        timer.LogResponse("error_code=", switch_err);
-        return tl::make_unexpected(switch_err);
+    const auto target = ResolveRoutedTarget(tenant_id_.value(), key);
+    if (!target) {
+        timer.LogResponse("error_code=", target.error());
+        return tl::make_unexpected(target.error());
     }
 
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
     auto result =
         InvokeRoutedWithSlotRetry<&WrappedMasterService::UpsertRevoke, void>(
-            /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
+            *target, /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
             client_id_, key, replica_type, tenant_id_.value(), trace_id,
             operation_id);
     timer.LogResponseExpected(result);
@@ -2480,7 +2758,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertRevoke(
 
     std::vector<tl::expected<void, ErrorCode>> results(
         keys.size(),
-        tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
     auto groups = GroupKeysBySubmaster(keys, tenant_id_.value());
     for (auto& [submaster, indices] : groups) {
@@ -2489,7 +2767,6 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertRevoke(
                          << " key(s) have no submaster, marked unavailable";
             continue;
         }
-        SwitchToSubmasterByAddress(submaster);
 
         std::vector<std::string> group_keys;
         group_keys.reserve(indices.size());
@@ -2498,8 +2775,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertRevoke(
         }
 
         auto group_result =
-            invoke_batch_rpc<&WrappedMasterService::BatchUpsertRevoke, void>(
-                group_keys.size(), client_id_, group_keys, tenant_id_.value());
+            invoke_batch_rpc_at<&WrappedMasterService::BatchUpsertRevoke, void>(submaster, group_keys.size(), client_id_, group_keys, tenant_id_.value());
         for (size_t j = 0; j < indices.size(); ++j) {
             results[indices[j]] = std::move(group_result[j]);
         }
@@ -2512,10 +2788,9 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertRevoke(
         [this, &results](const std::string& submaster,
                          std::vector<std::string> group_keys,
                          const std::vector<size_t>& group_orig) {
-            SwitchToSubmasterByAddress(submaster);
             auto group_result =
-                invoke_batch_rpc<&WrappedMasterService::BatchUpsertRevoke,
-                                 void>(group_keys.size(), client_id_,
+                invoke_batch_rpc_at<&WrappedMasterService::BatchUpsertRevoke,
+                                 void>(submaster, group_keys.size(), client_id_,
                                        group_keys, tenant_id_.value());
             if (group_result.size() != group_orig.size()) {
                 return false;
@@ -2539,15 +2814,15 @@ tl::expected<void, ErrorCode> MasterClient::Remove(const std::string& key,
     ScopedVLogTimer timer(1, "MasterClient::Remove");
     timer.LogRequest("key=", key, ", force=", force);
 
-    ErrorCode switch_err = SwitchToSubmaster(tenant_id_.value(), key);
-    if (switch_err != ErrorCode::OK) {
-        timer.LogResponse("error_code=", switch_err);
-        return tl::make_unexpected(switch_err);
+    const auto target = ResolveRoutedTarget(tenant_id_.value(), key);
+    if (!target) {
+        timer.LogResponse("error_code=", target.error());
+        return tl::make_unexpected(target.error());
     }
 
     auto result =
         InvokeRoutedWithSlotRetry<&WrappedMasterService::Remove, void>(
-            /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
+            *target, /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
             key, force, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
@@ -2590,7 +2865,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchRemove(
 
     std::vector<tl::expected<void, ErrorCode>> results(
         keys.size(),
-        tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
     auto groups = GroupKeysBySubmaster(keys, tenant_id_.value());
     for (auto& [submaster, indices] : groups) {
@@ -2599,7 +2874,6 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchRemove(
                          << " key(s) have no submaster, marked unavailable";
             continue;
         }
-        SwitchToSubmasterByAddress(submaster);
 
         std::vector<std::string> group_keys;
         group_keys.reserve(indices.size());
@@ -2608,8 +2882,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchRemove(
         }
 
         auto group_result =
-            invoke_batch_rpc<&WrappedMasterService::BatchRemove, void>(
-                group_keys.size(), group_keys, force, tenant_id_.value());
+            invoke_batch_rpc_at<&WrappedMasterService::BatchRemove, void>(submaster, group_keys.size(), group_keys, force, tenant_id_.value());
         for (size_t j = 0; j < indices.size(); ++j) {
             results[indices[j]] = std::move(group_result[j]);
         }
@@ -2622,10 +2895,8 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchRemove(
         [this, &results, force](const std::string& submaster,
                                 std::vector<std::string> group_keys,
                                 const std::vector<size_t>& group_orig) {
-            SwitchToSubmasterByAddress(submaster);
             auto group_result =
-                invoke_batch_rpc<&WrappedMasterService::BatchRemove, void>(
-                    group_keys.size(), group_keys, force, tenant_id_.value());
+                invoke_batch_rpc_at<&WrappedMasterService::BatchRemove, void>(submaster, group_keys.size(), group_keys, force, tenant_id_.value());
             if (group_result.size() != group_orig.size()) {
                 return false;
             }
@@ -2818,6 +3089,36 @@ tl::expected<PingResponse, ErrorCode> MasterClient::Ping() {
             ping_pool, client_id_);
     timer.LogResponseExpected(result);
     return result;
+}
+
+tl::expected<MasterClient::PingOutcome, ErrorCode>
+MasterClient::PingWithTarget() {
+    ScopedVLogTimer timer(1, "MasterClient::PingWithTarget");
+    timer.LogRequest("client_id=", client_id_);
+
+    std::shared_ptr<RpcClientPool::ClientPool> ping_pool;
+    PingOutcome outcome;
+    {
+        MutexLocker lock(&connect_mutex_);
+        // Read the pool and the address it is bound to under the same lock:
+        // the fan-out must skip exactly the address this ping covered, so the
+        // two must not come from different moments.
+        outcome.used_control_pool =
+            ha_connection_policy_enabled_.load(std::memory_order_acquire);
+        outcome.actual_target = outcome.used_control_pool
+                                    ? ha_control_client_accessor_.GetAddress()
+                                    : client_accessor_.GetAddress();
+        ping_pool = outcome.used_control_pool
+                        ? ha_control_client_accessor_.GetClientPool()
+                        : client_accessor_.GetClientPool();
+    }
+    auto result =
+        invoke_rpc_with_client_pool<&WrappedMasterService::Ping, PingResponse>(
+            ping_pool, client_id_);
+    timer.LogResponseExpected(result);
+    if (!result) return tl::make_unexpected(result.error());
+    outcome.response = std::move(result.value());
+    return outcome;
 }
 
 std::string MasterClient::GetCurrentAddress() const {
@@ -3515,7 +3816,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchEvictDiskReplica(
 
     std::vector<tl::expected<void, ErrorCode>> results(
         keys.size(),
-        tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS));
+        tl::make_unexpected(ErrorCode::PARTITION_NOT_OWNED));
 
     auto groups = GroupKeysBySubmaster(keys, tenant_id);
     for (auto& [submaster, indices] : groups) {
@@ -3524,7 +3825,6 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchEvictDiskReplica(
                          << " key(s) have no submaster, marked unavailable";
             continue;
         }
-        SwitchToSubmasterByAddress(submaster);
 
         std::vector<std::string> group_keys;
         group_keys.reserve(indices.size());
@@ -3533,8 +3833,8 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchEvictDiskReplica(
         }
 
         auto group_result =
-            invoke_batch_rpc<&WrappedMasterService::BatchEvictDiskReplica,
-                             void>(group_keys.size(), client_id_, group_keys,
+            invoke_batch_rpc_at<&WrappedMasterService::BatchEvictDiskReplica,
+                             void>(submaster, group_keys.size(), client_id_, group_keys,
                                    tenant_id, replica_type);
         for (size_t j = 0; j < indices.size(); ++j) {
             results[indices[j]] = std::move(group_result[j]);
@@ -3550,10 +3850,9 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchEvictDiskReplica(
         [this, &results, &tenant_id, replica_type](
             const std::string& submaster, std::vector<std::string> group_keys,
             const std::vector<size_t>& group_orig) {
-            SwitchToSubmasterByAddress(submaster);
             auto group_result =
-                invoke_batch_rpc<&WrappedMasterService::BatchEvictDiskReplica,
-                                 void>(group_keys.size(), client_id_,
+                invoke_batch_rpc_at<&WrappedMasterService::BatchEvictDiskReplica,
+                                 void>(submaster, group_keys.size(), client_id_,
                                        group_keys, tenant_id, replica_type);
             if (group_result.size() != group_orig.size()) {
                 return false;

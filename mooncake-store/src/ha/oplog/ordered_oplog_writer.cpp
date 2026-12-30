@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -47,6 +48,9 @@ struct OrderedOpLogWriter::Impl {
         if (this->config.max_entries_per_batch == 0) {
             this->config.max_entries_per_batch = 1;
         }
+        if (this->config.max_pending_entries == 0) {
+            this->config.max_pending_entries = this->config.max_entries_per_batch;
+        }
         if (this->config.initial_durable_prefix.last_seq == UINT64_MAX ||
             this->config.initial_durable_prefix.batch_id == UINT64_MAX) {
             accepting = false;
@@ -84,17 +88,27 @@ struct OrderedOpLogWriter::Impl {
         if (batch_busy || committed_entries.empty()) {
             return;
         }
-        size_t count =
-            std::min(committed_entries.size(), config.max_entries_per_batch);
-        // Never split a commit group across records: if the cap lands in the
-        // middle of a group, extend the seal to the end of that group. The
-        // cap is a batching efficiency knob; a group's atomicity is not.
-        while (count < committed_entries.size() &&
-               committed_entries[count].group != 0 &&
-               committed_entries[count].group ==
-                   committed_entries[count - 1].group) {
-            ++count;
+        size_t count = 0;
+        size_t bytes = 0;
+        while (count < committed_entries.size()) {
+            size_t end = count + 1;
+            const auto group = committed_entries[count].group;
+            while (group != 0 && end < committed_entries.size() &&
+                   committed_entries[end].group == group) ++end;
+            if (end > config.max_entries_per_batch) break;
+            size_t group_bytes = 0;
+            for (size_t i = count; i < end; ++i) {
+                const auto& entry = committed_entries[i].entry;
+                group_bytes += sizeof(entry) + entry.tenant_id.size() +
+                               entry.object_key.size() + entry.payload.size();
+            }
+            if (config.max_batch_bytes &&
+                group_bytes > config.max_batch_bytes - bytes) break;
+            bytes += group_bytes;
+            count = end;
         }
+        // Admission rejects oversized single entries/groups, so progress is
+        // always possible without splitting an atomic commit group.
         ready_entries.reserve(count);
         for (size_t i = 0; i < count; ++i) {
             ready_entries.push_back(std::move(committed_entries.front()));
@@ -108,14 +122,45 @@ struct OrderedOpLogWriter::Impl {
         batch_busy = true;
     }
 
+    // The local sequence still advances over discarded entries. Keep ranges
+    // so that waiters created after the batch completes see the same result.
+    ErrorCode RejectionAt(uint64_t sequence) const {
+        const auto after = rejected_ranges.upper_bound(sequence);
+        if (after == rejected_ranges.begin()) return ErrorCode::OK;
+        const auto& range = std::prev(after)->second;
+        return sequence <= range.last ? range.error : ErrorCode::OK;
+    }
+
+    void RecordRejection(const OpLogEntry& entry, ErrorCode error) {
+        const auto sequence = entry.sequence_id;
+        if (!rejected_ranges.empty() &&
+            rejected_ranges.rbegin()->second.last + 1 == sequence &&
+            rejected_ranges.rbegin()->second.error == error) {
+            rejected_ranges.rbegin()->second.last = sequence;
+        } else {
+            rejected_ranges.emplace(sequence, RejectedRange{sequence, error});
+        }
+        ReleaseEntry(entry);
+    }
+
+    void ReleaseEntry(const OpLogEntry& entry) {
+        buffered_bytes -= sizeof(entry) + entry.tenant_id.size() +
+                          entry.object_key.size() + entry.payload.size();
+        const auto pending = pending_by_partition.find(entry.cvm_partition_id);
+        if (pending != pending_by_partition.end() && --pending->second == 0) {
+            pending_by_partition.erase(pending);
+        }
+    }
+
     // Called with mutex held. Extracting nodes avoids allocating while
     // advancing the prefix and leaves later waiters untouched.
-    DurableWaiters TakeCoveredWaiters() {
-        DurableWaiters covered;
+    std::map<ErrorCode, DurableWaiters> TakeCoveredWaiters() {
+        std::map<ErrorCode, DurableWaiters> covered;
         auto end = durable_waiters.upper_bound(durable_prefix.last_seq);
         for (auto it = durable_waiters.begin(); it != end;) {
             auto current = it++;
-            covered.insert(durable_waiters.extract(current));
+            covered[RejectionAt(current->first)].insert(
+                durable_waiters.extract(current));
         }
         return covered;
     }
@@ -188,7 +233,14 @@ struct OrderedOpLogWriter::Impl {
     uint64_t next_group_id{1};
     DurablePrefix durable_prefix{config.initial_durable_prefix};
     DurableWaiters durable_waiters;
+    struct RejectedRange {
+        uint64_t last;
+        ErrorCode error;
+    };
+    std::map<uint64_t, RejectedRange> rejected_ranges;
     size_t open_waiting_slots{0};
+    size_t buffered_bytes{0};
+    std::map<uint32_t, size_t> pending_by_partition;
     std::unordered_set<uint64_t> active_reservations;
     std::deque<PendingEntry> committed_entries;
     std::vector<PendingEntry> ready_entries;
@@ -282,9 +334,10 @@ OrderedOpLogWriter::ReserveBatch(size_t entry_count) {
     if (entry_count == 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+    const auto pending_limit = impl_->config.max_pending_entries;
     if (entry_count > impl_->config.max_entries_per_batch ||
-        impl_->open_waiting_slots >
-            impl_->config.max_entries_per_batch - entry_count) {
+        entry_count > pending_limit ||
+        impl_->open_waiting_slots > pending_limit - entry_count) {
         return tl::make_unexpected(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
     }
     const uint64_t id = impl_->next_reservation_id++;
@@ -320,6 +373,26 @@ OrderedOpLogWriter::Commit(Reservation&& reservation, OpLogEntry entry,
     std::string reason;
     if (!ValidateOpLogBatchEntry(entry, &reason)) {
         return reject_reservation(ErrorCode::INVALID_PARAMS);
+    }
+    if (impl_->config.prepare_entry) {
+        const auto err = impl_->config.prepare_entry(entry);
+        if (err != ErrorCode::OK) {
+            return reject_reservation(err);
+        }
+    }
+    const size_t bytes = sizeof(entry) + entry.tenant_id.size() +
+                         entry.object_key.size() + entry.payload.size();
+    if (impl_->config.max_batch_bytes &&
+        bytes > impl_->config.max_batch_bytes) {
+        return reject_reservation(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+    }
+    if (const size_t cap = impl_->config.max_buffered_bytes;
+        cap && bytes > cap - impl_->buffered_bytes) {
+        return reject_reservation(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+    }
+    impl_->buffered_bytes += bytes;
+    if (entry.cvm_partition_id != UINT32_MAX) {
+        ++impl_->pending_by_partition[entry.cvm_partition_id];
     }
     reservation.writer_ = nullptr;
     reservation.id_ = 0;
@@ -372,12 +445,30 @@ OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
     if (impl_->stop_requested) {
         return reject_reservation(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    for (const auto& entry : entries) {
+    size_t bytes = 0;
+    for (auto& entry : entries) {
         std::string reason;
         if (!ValidateOpLogBatchEntry(entry, &reason)) {
             return reject_reservation(ErrorCode::INVALID_PARAMS);
         }
+        if (impl_->config.prepare_entry) {
+            const auto err = impl_->config.prepare_entry(entry);
+            if (err != ErrorCode::OK) {
+                return reject_reservation(err);
+            }
+        }
+        bytes += sizeof(entry) + entry.tenant_id.size() +
+                 entry.object_key.size() + entry.payload.size();
     }
+    if (impl_->config.max_batch_bytes &&
+        bytes > impl_->config.max_batch_bytes) {
+        return reject_reservation(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+    }
+    if (const size_t cap = impl_->config.max_buffered_bytes;
+        cap && bytes > cap - impl_->buffered_bytes) {
+        return reject_reservation(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+    }
+    impl_->buffered_bytes += bytes;
     reservation.writer_ = nullptr;
     reservation.id_ = 0;
     reservation.slots_ = 0;
@@ -390,6 +481,9 @@ OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
         entry.prefix_hash = 0;
         entry.sequence_id = impl_->next_sequence_id++;
         handles.push_back(PendingHandle(entry.sequence_id));
+        if (entry.cvm_partition_id != UINT32_MAX) {
+            ++impl_->pending_by_partition[entry.cvm_partition_id];
+        }
         Impl::PendingEntry pending{.entry = std::move(entry),
                                    .callback = callback};
         pending.group = group;
@@ -424,7 +518,8 @@ async_simple::Future<ErrorCode> OrderedOpLogWriter::AwaitDurable(
     uint64_t sequence) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->durable_prefix.last_seq >= sequence) {
-        return async_simple::makeReadyFuture<ErrorCode>(ErrorCode::OK);
+        return async_simple::makeReadyFuture<ErrorCode>(
+            impl_->RejectionAt(sequence));
     }
     if (impl_->terminal_state.has_value()) {
         return async_simple::makeReadyFuture<ErrorCode>(
@@ -442,7 +537,15 @@ async_simple::Future<ErrorCode> OrderedOpLogWriter::AwaitDurable(
 
 bool OrderedOpLogWriter::IsAccepting() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    return impl_->accepting;
+    return impl_->accepting &&
+           impl_->open_waiting_slots < impl_->config.max_pending_entries &&
+           (!impl_->config.max_buffered_bytes ||
+            impl_->buffered_bytes < impl_->config.max_buffered_bytes);
+}
+
+bool OrderedOpLogWriter::IsPartitionDrained(uint32_t partition_id) const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return !impl_->pending_by_partition.count(partition_id);
 }
 
 bool OrderedOpLogWriter::IsCallbackThread() const {
@@ -496,7 +599,7 @@ ErrorCode OrderedOpLogWriter::WaitDurable(
         return impl_->terminal_state ? impl_->terminal_state->error
                                      : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
-    return ErrorCode::OK;
+    return impl_->RejectionAt(sequence_id);
 }
 
 void OrderedOpLogWriter::Start() {
@@ -540,6 +643,8 @@ void OrderedOpLogWriter::Start() {
 #endif
                 callback_entry.callback(callback_entry.entry);
             }
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            impl_->ReleaseEntry(callback_entry.entry);
         }
     });
     impl_->writer_thread = std::thread([this] {
@@ -581,8 +686,13 @@ void OrderedOpLogWriter::Start() {
             constexpr auto kInitialRetryDelay = std::chrono::milliseconds(1);
             constexpr auto kMaxRetryDelay = std::chrono::milliseconds(1000);
             auto retry_delay = kInitialRetryDelay;
+            const auto first_attempt = std::chrono::steady_clock::now();
+            auto next_retry_log = first_attempt;
+            size_t attempts = 0;
             std::optional<std::chrono::steady_clock::time_point> retry_deadline;
             bool retry_attempt = false;
+            std::optional<OpLogBatchRecord> surviving;
+            std::vector<ErrorCode> rejected;
 
             while (true) {
                 TestFailPoint::Wait("batch_before_txn");
@@ -609,7 +719,12 @@ void OrderedOpLogWriter::Start() {
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
                 const auto txn_started_at = Impl::Clock::now();
 #endif
-                ErrorCode err = impl_->write_batch(batch, expected_prefix);
+                const auto& attempt = surviving ? *surviving : batch;
+                ++attempts;
+                ErrorCode err = attempt.entries.empty()
+                                    ? ErrorCode::OK
+                                    : impl_->write_batch(attempt,
+                                                         expected_prefix);
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
                 const auto txn_latency_us =
                     std::chrono::duration_cast<std::chrono::microseconds>(
@@ -619,11 +734,15 @@ void OrderedOpLogWriter::Start() {
                     txn_latency_us);
 #endif
                 if (err == ErrorCode::OK) {
-                    Impl::DurableWaiters waiters;
+                    std::map<ErrorCode, Impl::DurableWaiters> waiters;
                     TestFailPoint::Wait("batch_txn_succeeded_before_callback");
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
                     const auto durable_at = Impl::Clock::now();
-                    for (const auto& entry : entries) {
+                    for (size_t i = 0; i < entries.size(); ++i) {
+                        if (!rejected.empty() && rejected[i] != ErrorCode::OK) {
+                            continue;
+                        }
+                        const auto& entry = entries[i];
                         HAMetricManager::instance()
                             .observe_batch_record_commit_to_durable_us(
                                 std::chrono::duration_cast<
@@ -636,12 +755,17 @@ void OrderedOpLogWriter::Start() {
                         std::lock_guard<std::mutex> lock(impl_->mutex);
                         impl_->durable_prefix = {.batch_id = batch.batch_id,
                                                  .last_seq = batch.last_seq};
-                        waiters = impl_->TakeCoveredWaiters();
                         impl_->last_error = ErrorCode::OK;
                         impl_->accepting = !impl_->stop_requested;
                         impl_->retry_delay_ms = 0;
                         impl_->stuck_range.reset();
                         for (size_t i = 0; i < entries.size(); ++i) {
+                            if (!rejected.empty() &&
+                                rejected[i] != ErrorCode::OK) {
+                                impl_->RecordRejection(batch.entries[i],
+                                                       rejected[i]);
+                                continue;
+                            }
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
                             entries[i].durable_at = durable_at;
 #endif
@@ -649,13 +773,16 @@ void OrderedOpLogWriter::Start() {
                             impl_->callback_entries.push_back(
                                 std::move(entries[i]));
                         }
+                        waiters = impl_->TakeCoveredWaiters();
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
                         auto& metrics = HAMetricManager::instance();
-                        metrics.inc_batch_record_durable_batches();
-                        metrics.inc_batch_record_durable_entries(
-                            batch.entries.size());
-                        metrics.observe_batch_record_batch_entries(
-                            batch.entries.size());
+                        if (!attempt.entries.empty()) {
+                            metrics.inc_batch_record_durable_batches();
+                            metrics.inc_batch_record_durable_entries(
+                                attempt.entries.size());
+                            metrics.observe_batch_record_batch_entries(
+                                attempt.entries.size());
+                        }
                         metrics.set_batch_record_last_batch_id(batch.batch_id);
                         metrics.set_batch_record_durable_sequence(
                             batch.last_seq);
@@ -667,10 +794,83 @@ void OrderedOpLogWriter::Start() {
                         impl_->PublishRuntime();
                     }
                     impl_->cv.notify_all();
-                    Impl::CompleteWaiters(std::move(waiters), ErrorCode::OK);
+                    for (auto& [error, completed] : waiters) {
+                        Impl::CompleteWaiters(std::move(completed), error);
+                    }
                     break;
                 }
 
+                const auto write_error = err;
+                const auto retry_now = std::chrono::steady_clock::now();
+                const bool log_retry = retry_now >= next_retry_log;
+                const char* recheck = "not_applicable";
+                bool filtered_entries = false;
+                if ((err == ErrorCode::ETCD_TRANSACTION_FAIL ||
+                     err == ErrorCode::INCOMPLETE_OPLOG_CATCH_UP) &&
+                    impl_->config.find_rejected_entries) {
+                    const auto failures =
+                        impl_->config.find_rejected_entries(attempt);
+                    err = failures ? ErrorCode::ETCD_OPERATION_ERROR
+                                   : failures.error();
+                    recheck = !failures ? "failed" :
+                              failures->empty() ? "no_rejected_entries" :
+                                                  "rejected_entries";
+                    if (failures && !failures->empty()) {
+                        // Keep every entry of an atomic commit group together.
+                        // Local sequence ids map back to the original batch.
+                        rejected.resize(batch.entries.size(), ErrorCode::OK);
+                        std::map<uint64_t, ErrorCode> groups;
+                        for (const auto& failure : *failures) {
+                            const auto original =
+                                attempt.entries.at(failure.index).sequence_id -
+                                batch.first_seq;
+                            if (entries[original].group == 0) {
+                                rejected[original] = failure.error;
+                            } else {
+                                groups.try_emplace(entries[original].group,
+                                                   failure.error);
+                            }
+                        }
+                        OpLogBatchRecord filtered;
+                        filtered.batch_id = batch.batch_id;
+                        // The Submaster backend resequences each surviving stream.
+                        filtered.first_seq = batch.first_seq;
+                        filtered.last_seq = batch.last_seq;
+                        for (size_t i = 0; i < entries.size(); ++i) {
+                            const auto group = groups.find(entries[i].group);
+                            if (group != groups.end()) rejected[i] = group->second;
+                            if (rejected[i] == ErrorCode::OK) {
+                                filtered.entries.push_back(batch.entries[i]);
+                            } else if (impl_->config.on_rejected) {
+                                impl_->config.on_rejected(batch.entries[i],
+                                                          rejected[i]);
+                            }
+                        }
+                        surviving = std::move(filtered);
+                        filtered_entries = true;
+                    }
+                }
+                if (log_retry) {
+                    next_retry_log = retry_now + std::chrono::seconds(30);
+                    std::unordered_set<uint32_t> partitions;
+                    for (const auto& entry : batch.entries) {
+                        if (entry.cvm_partition_id != UINT32_MAX)
+                            partitions.insert(entry.cvm_partition_id);
+                    }
+                    LOG(WARNING) << "event=oplog_batch_write_unresolved batch_id="
+                                 << batch.batch_id << " partitions="
+                                 << partitions.size() << " entries="
+                                 << batch.entries.size() << " attempts="
+                                 << attempts << " age_ms="
+                                 << std::chrono::duration_cast<
+                                        std::chrono::milliseconds>(
+                                        retry_now - first_attempt)
+                                        .count()
+                                 << " write_error=" << write_error
+                                 << " recheck=" << recheck
+                                 << " result=" << err;
+                }
+                if (filtered_entries) continue;
                 if (!IsRetryableWriteError(err)) {
                     const auto reason =
                         err == ErrorCode::ETCD_TRANSACTION_FAIL
@@ -690,7 +890,9 @@ void OrderedOpLogWriter::Start() {
 #endif
                     ++impl_->retry_count;
                     impl_->last_error = err;
-                    impl_->accepting = false;
+                    if (!impl_->config.buffer_during_retry) {
+                        impl_->accepting = false;
+                    }
                     impl_->retry_delay_ms = retry_delay.count();
                     impl_->PublishRuntime();
                     if (!retry_deadline.has_value() &&

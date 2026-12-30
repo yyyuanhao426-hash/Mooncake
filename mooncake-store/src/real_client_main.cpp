@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <csignal>
+#include <cstdlib>
 #include <string_view>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
@@ -32,6 +33,17 @@ DEFINE_string(ub_numa_nodes, "",
               "Comma-separated NUMA nodes for UB global segments; empty uses "
               "all discovered NUMA nodes on multi-NUMA hosts");
 DEFINE_int32(threads, 1, "Number of threads for client service");
+DEFINE_bool(ub_port_watch, true,
+            "Enable the UB port state watcher (observation only)");
+DEFINE_int32(ub_port_watch_interval_sec, 3,
+             "UB port watcher reconcile/log period in seconds (>=1)");
+DEFINE_bool(ub_port_watch_xalarm, true,
+            "UB port watcher subscribes to xalarm link events (1016)");
+DEFINE_string(ub_port_watch_sysfs_root, "/sys",
+              "UB port watcher sysfs root (test injection only)");
+DEFINE_int32(store_lease_interval_sec, 3,
+             "Store lease loop period in seconds (clamped to 1-5): lease "
+             "keepalive and UB health report cadence");
 DEFINE_string(tenant_id, "default", "Tenant identifier");
 DEFINE_bool(scheduling, false, "Enable Transfer Engine scheduling");
 DEFINE_uint64(scheduler_quantum_bytes, 1ULL << 20, "Scheduler byte quantum");
@@ -183,6 +195,28 @@ int main(int argc, char *argv[]) {
 
     gflags::SetVersionString(mooncake::MOONCAKE_DISPLAY_VERSION);
     gflags::ParseCommandLineFlags(&argc, &argv, true);
+    // Explicit --ub_port_watch* / --store_lease_interval_sec flags override the
+    // matching MC_* env vars consumed by the client (design S3,
+    // docs/analyze/store-ub-link-watch-design.md §9.4). A flag left at its
+    // default never overrides an operator's environment variable.
+    {
+        mooncake::ApplyFlagEnvIfExplicitlySet(
+            "ub_port_watch", "MC_UB_PORT_WATCH",
+            FLAGS_ub_port_watch ? "true" : "false");
+        mooncake::ApplyFlagEnvIfExplicitlySet(
+            "ub_port_watch_interval_sec", "MC_UB_PORT_WATCH_INTERVAL_SEC",
+            std::to_string(FLAGS_ub_port_watch_interval_sec));
+        mooncake::ApplyFlagEnvIfExplicitlySet(
+            "ub_port_watch_xalarm", "MC_UB_PORT_WATCH_XALARM",
+            FLAGS_ub_port_watch_xalarm ? "true" : "false");
+        mooncake::ApplyFlagEnvIfExplicitlySet("ub_port_watch_sysfs_root",
+                                              "MC_UB_PORT_WATCH_SYSFS_ROOT",
+                                              FLAGS_ub_port_watch_sysfs_root);
+        // The client clamps the value to [1, 5] and warns on garbage.
+        mooncake::ApplyFlagEnvIfExplicitlySet(
+            "store_lease_interval_sec", "MC_STORE_LEASE_INTERVAL_SEC",
+            std::to_string(FLAGS_store_lease_interval_sec));
+    }
     if (!FLAGS_log_dir.empty()) {
         // MC_LOG_DIR may have initialized glog (and set FLAGS_log_dir) from
         // a static initializer before main — see glog_compat.h.

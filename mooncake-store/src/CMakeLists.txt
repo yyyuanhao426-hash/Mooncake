@@ -15,6 +15,9 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     config/rpc_timeout_config.cpp
     config/replica_selection_config.cpp
     config/store_cluster_identity_config.cpp
+    # cvm/cvm_controller.cpp resolves the host identity of every submaster, so
+    # both the master and the client need this implementation.
+    config/client_host_identity_config.cpp
     storage/distributed/distributed_storage_backend.cpp
     storage/distributed/object_storage_backend.cpp
     storage/distributed/posix_fs_adapter.cpp
@@ -26,8 +29,11 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     # objects) reference these, so they are compiled once here.
     cvm/etcd_view_store.cpp
     cvm/cvm_controller.cpp
-    cvm/slot_owner_heartbeat.cpp
-    cvm/slot_migrator.cpp
+    # Store UB health report codec + leader verdict: referenced by the client
+    # reporter and by the leader's lease reconciliation.
+    cvm/store_ub_health.cpp
+    cvm/partition_owner_heartbeat.cpp
+    cvm/partition_migrator.cpp
     cvm/cvm_http_server.cpp
     cvm/inter_master_rpc.cpp
     partition/partition_router.cpp
@@ -89,6 +95,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     ha/common/redis/redis_connection.cpp
     ha/leadership/backends/redis/redis_leader_coordinator.cpp
     ha/leadership/master_service_supervisor.cpp
+    ha/submaster_watchdog.cpp
     shutdown_request.cpp
     ha/master_metrics_reporter.cpp
     ha/kv/etcd_ha_kv_backend.cpp
@@ -132,6 +139,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     ha/oplog/oplog_types.cpp
     ha/oplog/oplog_batch_codec.cpp
     ha/oplog/oplog_batch_storage.cpp
+    ha/oplog/partition_oplog_replica.cpp
     ha/oplog/oplog_batch_standby_reader.cpp
     ha/oplog/oplog_batch_types.cpp
     ha/oplog/ordered_oplog_writer.cpp
@@ -143,6 +151,9 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     ha_metric_manager.cpp)
 
 set(MOONCAKE_STORE_CLIENT_SOURCES
+    ub/ub_port_watcher.cpp
+    ub/ub_xalarm_client.cpp
+    ub/ub_health_reporter.cpp
     common/client_buffer_allocation.cpp
     mmap_arena.cpp
     config/hugepage_config.cpp
@@ -180,7 +191,6 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     shm_helper.cpp
     config/shm_spdk_registration_config.cpp
     file_storage.cpp
-    config/client_host_identity_config.cpp
     ssd_prefetcher.cpp
     config/client_metric_config.cpp
     config/client_object_checksum_config.cpp
@@ -726,6 +736,7 @@ set_target_properties(mooncake_store_shared_objects
                       PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(mooncake_store_shared_objects
                            PRIVATE ${MOONCAKE_STORE_INCLUDE_DIRS}
+                                   ${CMAKE_CURRENT_SOURCE_DIR}
                                    ${MOONCAKE_STORE_SPDIAG_DEF_DIR})
 target_link_libraries(
   mooncake_store_shared_objects
@@ -857,6 +868,14 @@ endif()
 if(USE_TENT)
   target_compile_definitions(mooncake_store_client_objects PRIVATE USE_TENT)
   target_link_libraries(mooncake_store_client_objects PRIVATE tent)
+endif()
+if(STORE_XALARM_FOUND)
+  target_compile_definitions(mooncake_store_client_objects
+                             PRIVATE MC_STORE_HAVE_XALARM)
+  target_include_directories(mooncake_store_client_objects
+                             PRIVATE ${XALARM_INCLUDE_DIR})
+  target_link_libraries(mooncake_store_client_objects
+                        PRIVATE ${XALARM_LIBRARY})
 endif()
 
 # Reduced Store library linked by mooncake_master.
@@ -1025,6 +1044,12 @@ if(CMAKE_BUILD_TYPE_UPPER STREQUAL "RELEASE")
   target_link_options(mooncake_master PRIVATE -Os -s)
 endif()
 install(TARGETS mooncake_master DESTINATION bin)
+if(STORE_USE_ETCD AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  install(
+    PROGRAMS ../tools/mooncake_monitor.py
+    DESTINATION bin
+    RENAME mooncake-monitor)
+endif()
 
 # 930: VSegment quota planner tool.
 add_executable(vsegment_quota_planner ../tools/vsegment_quota_planner.cpp)
@@ -1132,6 +1157,15 @@ target_link_libraries(
   nof_register PRIVATE mooncake_store mooncake_common pthread asio_shared
                        SpDiag::spdiag_lib)
 target_link_options(nof_register PRIVATE "LINKER:--as-needed")
+
+if(STORE_USE_ETCD)
+  add_executable(nof_store_daemon nof_store_daemon.cpp)
+  target_link_libraries(
+    nof_store_daemon PRIVATE mooncake_store mooncake_common pthread
+                             asio_shared SpDiag::spdiag_lib)
+  target_link_options(nof_store_daemon PRIVATE "LINKER:--as-needed")
+  install(TARGETS nof_store_daemon DESTINATION bin)
+endif()
 
 add_executable(nof_unregister nof_unregister.cpp)
 target_link_libraries(

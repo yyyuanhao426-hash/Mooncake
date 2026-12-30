@@ -33,20 +33,19 @@ namespace mooncake {
 struct RequestTimingStash {
     // Query sub-segments (written by MasterClient::GetReplicaList /
     // UpsertStart / BatchGetReplicaList).  These are ACCUMULATED across every
-    // metadata query issued while serving one request: Client::Query may
-    // re-route and call GetReplicaList twice, and batch queries fan out per
-    // submaster.  Consumers snapshot them at the query return point, so
-    //     query_total_us ≈ query_route_us + query_rpc_us + query_retry_us + glue
+    // metadata query issued while serving one request. Batch queries fan out
+    // per submaster. Consumers snapshot them at the query return point, so
+    //     query_total_us ≈ query_route_us + query_rpc_us + query_retry_us +
+    //     glue
     // stays valid on re-route/retry paths.
     //
-    // query_route_us covers slot resolution + submaster selection +
-    // connection establishment (the SwitchToSubmaster call).  In steady
-    // state this is near zero; nonzero on first contact or migration.
+    // query_route_us covers target resolution for single keys and grouping
+    // by owner for batch queries.
     int64_t query_route_us = 0;
     // First-attempt RPC wire time (sum of RoutedCallTiming.rpc_first_us).
     int64_t query_rpc_us = 0;
     // Internal retry windows: route reload + retry switch + retry RPC +
-    // bounded backoff, plus the outer Client::Query route refresh.
+    // bounded backoff.
     int64_t query_retry_us = 0;
     int64_t query_retry_count = 0;
 
@@ -65,16 +64,16 @@ struct RequestTimingStash {
     int64_t read_submit_us = 0;
 
     // Put-family segments (written by Client::Put / Client::Upsert).
-    int64_t checksum_us = 0;    // checksum computation (put/upsert)
-    int64_t prepare_us = 0;     // slice prep before PutStart/UpsertStart
-    int64_t put_start_us = 0;   // PutStart RPC (routing + wire)
-    int64_t transfer_us = 0;    // TE submit + wait (client-side span)
-    int64_t put_end_us = 0;     // PutEnd RPC (routing + wire)
-    int64_t revoke_us = 0;      // PutRevoke RPC on failure
-    int64_t query_us = 0;       // upsert: existing-object query
-    int64_t finalize_us = 0;    // upsert: finalize
+    int64_t checksum_us = 0;          // checksum computation (put/upsert)
+    int64_t prepare_us = 0;           // slice prep before PutStart/UpsertStart
+    int64_t put_start_us = 0;         // PutStart RPC (routing + wire)
+    int64_t transfer_us = 0;          // TE submit + wait (client-side span)
+    int64_t put_end_us = 0;           // PutEnd RPC (routing + wire)
+    int64_t revoke_us = 0;            // PutRevoke RPC on failure
+    int64_t query_us = 0;             // upsert: existing-object query
+    int64_t finalize_us = 0;          // upsert: finalize
     int64_t cache_invalidate_us = 0;  // upsert: hot-cache invalidate
-    uint64_t replicas = 0;      // replica count from PutStart/UpsertStart
+    uint64_t replicas = 0;            // replica count from PutStart/UpsertStart
 
     void reset() { *this = {}; }
 };

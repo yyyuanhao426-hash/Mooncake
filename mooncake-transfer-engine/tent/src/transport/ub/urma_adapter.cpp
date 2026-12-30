@@ -167,6 +167,17 @@ class UnavailableUrmaAdapter final : public UrmaAdapter {
 
 #if defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
 
+// URMA packs major/minor/patch as 32/16/16 bits. Native segment
+// descriptors have a 32-bit API field, so encode the components as 8/8/16.
+// Never silently alias two SDK versions or discard the major on import.
+constexpr uint64_t kUrmaApiVersion = URMA_API_VERSION;
+constexpr uint64_t kUrmaMajor = kUrmaApiVersion >> 32;
+constexpr uint64_t kUrmaMinor = (kUrmaApiVersion >> 16) & 0xffff;
+static_assert(kUrmaMajor <= UINT8_MAX && kUrmaMinor <= UINT8_MAX,
+              "URMA API version does not fit the native segment descriptor");
+constexpr uint32_t kUrmaApiVersionWire = static_cast<uint32_t>(
+    (kUrmaMajor << 24) | (kUrmaMinor << 16) | (kUrmaApiVersion & 0xffff));
+
 Status nativeError(const char* operation, int native_status) {
     return Status::InternalError(std::string(operation) +
                                  " failed with URMA status " +
@@ -283,6 +294,12 @@ DeviceCapabilities convertCapabilities(const urma_device_attr_t& attr) {
     result.max_write_size = attr.dev_cap.max_write_size;
     result.feature_flags = attr.dev_cap.feature.value;
     result.transport_modes = attr.dev_cap.trans_mode;
+    result.max_recv_sge = attr.dev_cap.max_jfr_sge;
+    result.rm_tp_cap = attr.dev_cap.rm_tp_cap.value;
+    static_assert(URMA_MAX_PRIORITY_CNT == 16);
+    for (size_t i = 0; i < result.priority_tp_type_masks.size(); ++i)
+        result.priority_tp_type_masks[i] =
+            attr.dev_cap.priority_info[i].tp_type.value;
     return result;
 }
 
@@ -1128,7 +1145,7 @@ class RealUrmaAdapter final : public UrmaAdapter {
    public:
     bool available() const noexcept override { return true; }
     uint32_t nativeApiVersion() const noexcept override {
-        return URMA_API_VERSION;
+        return kUrmaApiVersionWire;
     }
     size_t nativeSegmentDescriptorSize() const noexcept override {
         return sizeof(urma_seg_t);
@@ -1448,7 +1465,7 @@ class RealUrmaAdapter final : public UrmaAdapter {
                              << length << std::dec;
 
         SegmentDescriptor descriptor;
-        descriptor.urma_api_version = URMA_API_VERSION;
+        descriptor.urma_api_version = kUrmaApiVersionWire;
         descriptor.urma_abi_size = sizeof(urma_seg_t);
         descriptor.hex = encodeHex(segment_context, segment_context_size);
         urma_put_seg_ctx(segment_context);
@@ -1477,7 +1494,7 @@ class RealUrmaAdapter final : public UrmaAdapter {
             return Status::InvalidArgument(
                 "unsupported URMA segment descriptor schema");
         }
-        if (descriptor.urma_api_version != URMA_API_VERSION) {
+        if (descriptor.urma_api_version != kUrmaApiVersionWire) {
             return Status::InvalidArgument(
                 "URMA segment descriptor API version mismatch");
         }
@@ -1917,6 +1934,16 @@ class RealUrmaAdapter final : public UrmaAdapter {
 #endif  // defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
 
 }  // namespace
+
+#if defined(TENT_HAS_REAL_URMA) && TENT_HAS_REAL_URMA
+std::shared_ptr<urma_context_t> borrowRmContext(const ContextPtr& ctx) {
+    auto real = std::dynamic_pointer_cast<RealContext>(ctx);
+    if (!real || real->isBondingDevice() ||
+        real->transportMode() != TransportMode::kRm)
+        return {};
+    return std::shared_ptr<urma_context_t>(ctx, real->native());
+}
+#endif
 
 std::shared_ptr<UrmaAdapter> createDefaultUrmaAdapter() {
 #if defined(TENT_UB_MOCK_ADAPTER) && TENT_UB_MOCK_ADAPTER

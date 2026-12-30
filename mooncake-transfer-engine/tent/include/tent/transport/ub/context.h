@@ -74,6 +74,10 @@ class UbContext final : public std::enable_shared_from_this<UbContext> {
     }
     [[nodiscard]] std::shared_ptr<UbJfc> jfc(size_t index) const;
 
+    size_t nextJfcIndex() {
+        return next_jfc_.fetch_add(1, std::memory_order_relaxed) % jfcs_.size();
+    }
+
     void addInflight(uint64_t bytes) noexcept;
     void removeInflight(uint64_t bytes) noexcept;
     [[nodiscard]] uint64_t inflightBytes() const noexcept {
@@ -100,6 +104,7 @@ class UbContext final : public std::enable_shared_from_this<UbContext> {
     std::vector<std::shared_ptr<UbJfc>> jfcs_;
     mutable std::mutex lifecycle_mutex_;
     std::atomic<State> state_{State::kUninitialized};
+    std::atomic<size_t> next_jfc_{0};
     std::atomic<uint64_t> inflight_bytes_{0};
     std::atomic<uint64_t> outstanding_wrs_{0};
     std::atomic<uint64_t> failure_started_ns_{0};

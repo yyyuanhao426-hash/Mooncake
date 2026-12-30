@@ -457,14 +457,22 @@ DEFINE_int64(global_file_segment_size,
 DEFINE_string(cluster_id, mooncake::DEFAULT_CLUSTER_ID,
               "Cluster ID for the master service, used for kvcache persistence "
               "in HA mode");
-DEFINE_uint32(submaster_count, 1,
-              "Maximum number of simultaneously serving submaster in the "
-              "cluster (CVM quota coordination, first-come-first-served). "
-              "Masters ranked beyond this limit are demoted to standby.");
+DEFINE_uint32(expected_submaster_count, 0,
+              "Deprecated compatibility option. CVM uses etcd quorum.");
+DEFINE_uint32(
+    submaster_standby_copies, 1,
+    "Number of cross-host standbys per partition or legacy rank (1 or 2).");
+DEFINE_uint32(
+    submaster_standby_max_lag_batches, 8,
+    "Maximum standby lag in batches before warm takeover or migration.");
+DEFINE_uint64(submaster_etcd_backend_quota_bytes, 2ULL * 1024 * 1024 * 1024,
+              "etcd quota-backend-bytes used for Submaster snapshot pressure. "
+              "0 disables usage-based triggering.");
+DEFINE_string(ha_mode, "single_master", "HA mode: single_master | submaster.");
 DEFINE_uint32(cvm_http_port, 0,
               "Port for the CVM external HTTP API (CvmHttpServer). 0 keeps it "
               "disabled.");
-DEFINE_string(cvm_http_host, "0.0.0.0",
+DEFINE_string(cvm_http_host, "127.0.0.1",
               "Bind host for the CVM external HTTP API (CvmHttpServer).");
 // 资源事实（Store 注册时上报到 SegmentDescriptor，供 vsegment 自动发现）。
 DEFINE_string(cvm_segment_default_medium, "REGISTERED_MEMORY",
@@ -495,12 +503,15 @@ DEFINE_uint64(snapshot_chunk_object_count, 1000000,
 DEFINE_uint64(snapshot_interval_seconds, 600,
               "Interval between standby batch OpLog snapshots in seconds");
 DEFINE_string(snapshot_object_store_type, "",
-              "Batch OpLog snapshot object store type: local or s3");
+              "Batch OpLog snapshot object store type: local or s3. "
+              "Defaults to local in submaster mode.");
 DEFINE_int32(oplog_poll_interval_ms, 1000,
              "Batch-record standby poll interval.");
 DEFINE_uint32(oplog_batch_max_entries, 1024,
-              "Maximum number of committed/reserved entries in the open "
-              "batch-record OpLog waiting batch.");
+              "Maximum entries in one persisted OpLog batch.");
+DEFINE_uint32(oplog_max_pending_entries, 0,
+              "Waiting entry limit before sealing an OpLog batch. Zero uses "
+              "the batch entry limit.");
 DEFINE_uint32(batch_oplog_retry_timeout_sec, 180,
               "Maximum time to retry transient batch OpLog standby errors.");
 
@@ -546,11 +557,17 @@ DEFINE_string(pod_namespace, "",
 
 DEFINE_uint64(put_start_discard_timeout_sec,
               mooncake::DEFAULT_PUT_START_DISCARD_TIMEOUT,
-              "Timeout for discarding uncompleted PutStart operations");
+              "Timeout for discarding uncompleted PutStart operations. Set "
+              "both put_start timeouts to zero to force same-size "
+              "memory/VSegment "
+              "upserts in place despite read leases (concurrent reads may "
+              "observe overwritten data); cleanup uses default timeouts");
 DEFINE_uint64(put_start_release_timeout_sec,
               mooncake::DEFAULT_PUT_START_RELEASE_TIMEOUT,
               "Timeout for releasing space allocated in uncompleted PutStart "
-              "operations");
+              "operations; when both put_start timeouts are zero, cleanup "
+              "uses default timeouts and memory/VSegment upserts bypass read "
+              "leases");
 DEFINE_bool(enable_disk_eviction, true,
             "Enable disk eviction feature for storage backend (default: true)");
 DEFINE_uint64(
@@ -831,6 +848,20 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
                             FLAGS_master_view_lease_ttl_sec);
     default_config.GetString("cluster_id", &master_config.cluster_id,
                              FLAGS_cluster_id);
+    default_config.GetUInt32("expected_submaster_count",
+                             &master_config.expected_submaster_count,
+                             FLAGS_expected_submaster_count);
+    default_config.GetUInt32("submaster_standby_copies",
+                             &master_config.submaster_standby_copies,
+                             FLAGS_submaster_standby_copies);
+    default_config.GetUInt32("submaster_standby_max_lag_batches",
+                             &master_config.submaster_standby_max_lag_batches,
+                             FLAGS_submaster_standby_max_lag_batches);
+    default_config.GetUInt64("submaster_etcd_backend_quota_bytes",
+                             &master_config.submaster_etcd_backend_quota_bytes,
+                             FLAGS_submaster_etcd_backend_quota_bytes);
+    default_config.GetString("ha_mode", &master_config.ha_mode,
+                             FLAGS_ha_mode);
     default_config.GetBool("enable_oplog", &master_config.enable_oplog,
                            FLAGS_enable_oplog);
     default_config.GetBool(
@@ -856,6 +887,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetUInt32("oplog_batch_max_entries",
                              &master_config.oplog_batch_max_entries,
                              FLAGS_oplog_batch_max_entries);
+    default_config.GetUInt32("oplog_max_pending_entries",
+                             &master_config.oplog_max_pending_entries,
+                             FLAGS_oplog_max_pending_entries);
     default_config.GetUInt32("batch_oplog_retry_timeout_sec",
                              &master_config.batch_oplog_retry_timeout_sec,
                              FLAGS_batch_oplog_retry_timeout_sec);
@@ -1377,10 +1411,31 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.cluster_id = FLAGS_cluster_id;
     }
-    if ((google::GetCommandLineFlagInfo("submaster_count", &info) &&
+    if ((google::GetCommandLineFlagInfo("expected_submaster_count", &info) &&
          !info.is_default) ||
         !conf_set) {
-        master_config.submaster_count = FLAGS_submaster_count;
+        master_config.expected_submaster_count =
+            FLAGS_expected_submaster_count;
+    }
+    if ((google::GetCommandLineFlagInfo("submaster_standby_copies", &info) &&
+         !info.is_default)) {
+        master_config.submaster_standby_copies = FLAGS_submaster_standby_copies;
+    }
+    if ((google::GetCommandLineFlagInfo("submaster_standby_max_lag_batches",
+                                        &info) &&
+         !info.is_default)) {
+        master_config.submaster_standby_max_lag_batches =
+            FLAGS_submaster_standby_max_lag_batches;
+    }
+    if ((google::GetCommandLineFlagInfo("submaster_etcd_backend_quota_bytes",
+                                        &info) && !info.is_default) || !conf_set) {
+        master_config.submaster_etcd_backend_quota_bytes =
+            FLAGS_submaster_etcd_backend_quota_bytes;
+    }
+    if ((google::GetCommandLineFlagInfo("ha_mode", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.ha_mode = FLAGS_ha_mode;
     }
     if ((google::GetCommandLineFlagInfo("cvm_http_port", &info) &&
          !info.is_default) ||
@@ -1464,6 +1519,11 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
          !info.is_default) ||
         !conf_set) {
         master_config.oplog_batch_max_entries = FLAGS_oplog_batch_max_entries;
+    }
+    if ((google::GetCommandLineFlagInfo("oplog_max_pending_entries", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.oplog_max_pending_entries = FLAGS_oplog_max_pending_entries;
     }
     if ((google::GetCommandLineFlagInfo("batch_oplog_retry_timeout_sec",
                                         &info) &&
@@ -1733,8 +1793,8 @@ BuildVSegmentAutoPlanPolicy(const mooncake::MasterConfig& config) {
               << policy.member_count << ", stripe_size=" << policy.stripe_size
               << ", member_extent_size=" << policy.member_extent_size
               << ", reserved_ratio=" << policy.reserved_ratio
-              << ", initial_vsegment_count="
-              << policy.initial_vsegment_count << ", required_medium="
+              << ", initial_vsegment_count=" << policy.initial_vsegment_count
+              << ", required_medium="
               << (policy.required_medium.empty() ? "auto"
                                                  : policy.required_medium)
               << ", io_alignment=" << policy.io_alignment;
@@ -1898,6 +1958,29 @@ int main(int argc, char* argv[]) {
 
     const std::string ha_backend_connstring =
         ResolveHABackendConnstring(master_config);
+    if (master_config.ha_mode != "single_master" &&
+        master_config.ha_mode != "submaster") {
+        LOG(ERROR) << "--ha_mode must be single_master or submaster";
+        return 1;
+    }
+    if (master_config.ha_mode == "submaster" &&
+        (!master_config.enable_ha || master_config.ha_backend_type != "etcd" ||
+         !master_config.enable_oplog || master_config.cluster_id.empty() ||
+         master_config.rpc_address.empty() ||
+         master_config.rpc_address == "0.0.0.0" ||
+         master_config.submaster_standby_copies < 1 ||
+         master_config.submaster_standby_copies > 2)) {
+        LOG(ERROR)
+            << "--ha_mode=submaster requires etcd HA, enable_oplog=true, "
+               "cluster_id, "
+               "a master address, and 1 or 2 standby copies";
+        return 1;
+    }
+    if (master_config.ha_mode == "submaster" &&
+        master_config.weight_management_oplog_capability_confirmed) {
+        LOG(WARNING) << "Weight mutations are disabled in submaster mode "
+                        "until their state has a recoverable source";
+    }
     if (master_config.enable_ha && ha_backend_connstring.empty()) {
         LOG(FATAL) << "HA backend connection string must be set when "
                    << "enable_ha is true, backend_type="
@@ -1914,6 +1997,10 @@ int main(int argc, char* argv[]) {
         !mooncake::ha::HaBackendSupportsOpLog(master_config.ha_backend_type)) {
         LOG(FATAL) << "enable_oplog requires ha_backend_type=etcd or redis";
         return 1;
+    }
+    if (master_config.ha_mode == "submaster" &&
+        master_config.snapshot_object_store_type.empty()) {
+        master_config.snapshot_object_store_type = "local";
     }
     if (auto error = ValidateBatchOpLogSnapshotConfig(master_config)) {
         LOG(FATAL) << *error;

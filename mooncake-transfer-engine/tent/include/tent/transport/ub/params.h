@@ -40,6 +40,16 @@ struct UbParams {
     bool numa_affinity = false;
     bool electrical_network = true;
 
+    // Set by the RM binding only. Native 1113 devices retain their own
+    // scheduling, error accounting and retry semantics.
+    bool reliable_device = false;
+    std::vector<std::string> physical_names;
+    bool honor_request_deadline = true;
+    bool retry_timeout_write = true;
+    uint64_t queue_budget = 65536;
+    uint32_t task_max_inflight_attempts = 4;
+    uint32_t defer_reflow_batch = 256;
+    uint32_t defer_reflow_max_gap_ms = 10;
     uint32_t worker_count = 6;
     uint32_t poller_count = 2;
     uint32_t jfc_per_context = 6;
@@ -78,6 +88,34 @@ struct UbParams {
         CHECK_STATUS(readBondingLevel(config, parsed.bonding.level));
         CHECK_STATUS(readTransportMode(config,
                                        parsed.bonding.transport_mode));
+        bool pool = false;
+        CHECK_STATUS(
+            readBool(config, "transports/ub/jetty_pool/enable", false, pool));
+        if (pool && parsed.bonding.transport_mode == TransportMode::kRm) {
+            parsed.poller_count = parsed.jfc_per_context = 1;
+            parsed.task_max_inflight_attempts = 8;
+        }
+        CHECK_STATUS(readBool(config, "transports/ub/honor_request_deadline",
+                              true, parsed.honor_request_deadline));
+        CHECK_STATUS(readBool(config, "transports/ub/retry_timeout_write", true,
+                              parsed.retry_timeout_write));
+        CHECK_STATUS(readPositive(config,
+                                  "transports/ub/task_max_inflight_attempts",
+                                  parsed.task_max_inflight_attempts,
+                                  parsed.task_max_inflight_attempts));
+        CHECK_STATUS(readPositive(config, "transports/ub/defer_reflow_batch",
+                                  parsed.defer_reflow_batch,
+                                  parsed.defer_reflow_batch));
+        CHECK_STATUS(readNonNegative(
+            config, "transports/ub/defer_reflow_max_gap_ms",
+            parsed.defer_reflow_max_gap_ms, parsed.defer_reflow_max_gap_ms));
+        const auto queue_key = "transports/ub/queue_budget";
+        const auto old_queue_key = "transports/ub/business_queue_budget";
+        if (config.contains(queue_key) && config.contains(old_queue_key))
+            return Status::InvalidArgument("Specify only one UB queue budget");
+        CHECK_STATUS(readPositive(
+            config, config.contains(old_queue_key) ? old_queue_key : queue_key,
+            parsed.queue_budget, parsed.queue_budget));
         CHECK_STATUS(readPositive(config, "transports/ub/worker_count",
                                   parsed.worker_count, parsed.worker_count));
         CHECK_STATUS(readPositive(config, "transports/ub/poller_count",
@@ -108,6 +146,9 @@ struct UbParams {
                 "transports/ub/max_slices_per_task exceeds size_t");
         }
         parsed.max_slices_per_task = static_cast<size_t>(max_slices_per_task);
+        if (pool && parsed.queue_budget < max_slices_per_task)
+            return Status::InvalidArgument(
+                "UB queue_budget below max_slices_per_task");
 
         CHECK_STATUS(readNonNegative(config, "transports/ub/max_retries",
                                      parsed.max_retries, parsed.max_retries));

@@ -169,8 +169,13 @@ Status decodeBufferMetadata(std::string_view encoded,
             const auto& descriptor = item.at("descriptor");
             segment.descriptor.schema_version =
                 descriptor.at("schema_version").get<uint32_t>();
-            segment.descriptor.urma_api_version =
-                descriptor.at("urma_api_version").get<uint32_t>();
+            const auto& api = descriptor.at("urma_api_version");
+            if (!api.is_number_unsigned() || api.get<uint64_t>() > UINT32_MAX) {
+                return Status::InvalidMetadataType(
+                    "Invalid URMA API version in UB segment "
+                    "descriptor" LOC_MARK);
+            }
+            segment.descriptor.urma_api_version = api.get<uint32_t>();
             segment.descriptor.urma_abi_size =
                 descriptor.at("urma_abi_size").get<uint32_t>();
             segment.descriptor.hex = descriptor.at("hex").get<std::string>();

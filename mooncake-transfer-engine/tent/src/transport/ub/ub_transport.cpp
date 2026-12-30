@@ -35,6 +35,8 @@
 #include "tent/transport/ub/slice.h"
 #include "tent/transport/ub/urma_adapter.h"
 #include "tent/transport/ub/workers.h"
+#include "ub-reliability/tent/install.h"
+#include "ub-reliability/tent/peer_control.h"
 
 namespace mooncake::tent {
 namespace {
@@ -144,6 +146,16 @@ struct UbTransport::Impl {
 
         std::vector<ub::DeviceInfo> discovered;
         status = adapter->discoverDevices(discovered);
+        if (!status.ok()) return failInstall(status);
+
+        std::set<std::string> topology_names;
+        for (size_t id = 0; id < local_topology->getNicCount(); ++id) {
+            const auto* nic = local_topology->getNicEntry(static_cast<int>(id));
+            if (nic && nic->type == Topology::NIC_UB)
+                topology_names.insert(nic->name);
+        }
+        status = reliability.install(*conf, params, topology_names, discovered,
+                                     adapter);
         if (!status.ok()) return failInstall(status);
 
         const bool explicit_filter = !params.device_filter.empty();
@@ -256,6 +268,7 @@ struct UbTransport::Impl {
 
         size_t safe_slice_size = params.slice_size;
         ub::JettyOptions jetty_options;
+        jetty_options.rotate_jfc = reliability.plan.jetty_reuse;
         for (const auto& context : contexts) {
             const auto& device_caps = context->deviceInfo().capabilities;
             auto clamp_slice = [&safe_slice_size](uint64_t limit) {
@@ -269,9 +282,10 @@ struct UbTransport::Impl {
             // max_message_size (dev_cap.max_msg_size) caps SEND/RECV messages
             // and is far smaller on some devices; clamping to it pinned
             // slice_size regardless of configuration.
-            // [TEST] skip device-limit clamp so slice_size=1M takes effect
-            // clamp_slice(device_caps.max_read_size);
-            // clamp_slice(device_caps.max_write_size);
+            if (params.reliable_device) {
+                clamp_slice(device_caps.max_read_size);
+                clamp_slice(device_caps.max_write_size);
+            }
             if (device_caps.max_jetty_depth != 0) {
                 jetty_options.depth =
                     std::min(jetty_options.depth, device_caps.max_jetty_depth);
@@ -299,8 +313,8 @@ struct UbTransport::Impl {
 
         buffers = std::make_unique<ub::UbBufferManager>(adapter, contexts);
         endpoints = std::make_unique<ub::EndpointStore>(
-            adapter, params.max_endpoints, params.jetty_per_endpoint,
-            jetty_options);
+            adapter, params.max_endpoints,
+            reliability.endpointJettyCount(params), jetty_options);
         ub::RailMonitorConfig rail_config;
         rail_config.cooldown_ns =
             static_cast<uint64_t>(params.endpoint_cooldown_ms) * 1'000'000ULL;
@@ -311,6 +325,8 @@ struct UbTransport::Impl {
             }
             return lhs * rhs;
         };
+        // Path capacity uses the local configuration even when bootstrap
+        // publishes a single logical Jetty for the entire pool.
         const uint64_t path_wrs =
             saturatedProduct(jetty_options.depth, params.jetty_per_endpoint);
         ub::QuotaLimits path_limits{
@@ -335,6 +351,16 @@ struct UbTransport::Impl {
             });
         callback_installed = true;
 
+        if (params.reliable_device) {
+            const auto& plan = reliability.plan;
+            peer_control = std::make_unique<ub::PeerControl>();
+            if (!peer_control->start(params.max_endpoints,
+                                     plan.handshake_threads, plan.refresh_ms,
+                                     plan.retry_ms, plan.handshake_timeout_ms,
+                                     plan.withdraw_grace))
+                return failInstall(
+                    Status::InternalError("Cannot start UB peer control"));
+        }
         workers = std::make_unique<ub::UbWorkers>(
             adapter, contexts, local_topology, &metadata->segmentManager(),
             buffers.get(), rails.get(), quota.get(), params,
@@ -392,6 +418,7 @@ struct UbTransport::Impl {
         installed.store(false, std::memory_order_release);
         shutting_down.store(true, std::memory_order_release);
 
+        if (peer_control) peer_control->stop();
         // Callback replacement waits for a currently executing UB bootstrap
         // handler, fencing all control-plane access before resources retire.
         if (callback_installed && metadata) {
@@ -409,6 +436,7 @@ struct UbTransport::Impl {
             }
             workers.reset();
         }
+        peer_control.reset();
         trace_reporter.reset();
         if (endpoints) {
             auto status = endpoints->clear();
@@ -437,7 +465,7 @@ struct UbTransport::Impl {
         rails.reset();
         quota.reset();
         if (adapter_initialized && adapter) {
-            auto status = adapter->shutdown();
+            auto status = reliability.release(adapter);
             if (!status.ok()) {
                 // A failed provider shutdown remains an initialized adapter
                 // for lifecycle purposes. Do not permit reinstall or discard
@@ -528,6 +556,30 @@ struct UbTransport::Impl {
                               request.remote_topology_id, peer_path};
         CHECK_STATUS(
             endpoints->getOrCreate(key, request.local_context, endpoint));
+        if (peer_control) {
+            // Copy RPC inputs; route metadata is pinned only for the caller.
+            auto exchange =
+                [this,
+                 local = MakeNicPath(
+                     local_segment_name,
+                     request.local_context->deviceInfo().topology_name),
+                 peer_path, addr = request.remote_segment->rpc_server_addr,
+                 generation =
+                     request.segment_generation](const auto& ep) -> Status {
+                UbBootstrapDesc bootstrap, response;
+                CHECK_STATUS(ep->makeBootstrapDesc(local_segment_name, local,
+                                                   peer_path, generation,
+                                                   bootstrap));
+                CHECK_STATUS(
+                    ControlClient::bootstrapUb(addr, bootstrap, response));
+                CHECK_STATUS(ep->bind(response));
+                recordReadyEndpoint(ep);
+                return Status::OK();
+            };
+            return peer_control->request(
+                endpoint, std::move(exchange),
+                [this](const auto& ep) { (void)endpoints->retire(ep); });
+        }
         if (endpoint->ready()) {
             recordReadyEndpoint(endpoint);
             return Status::OK();
@@ -586,6 +638,13 @@ struct UbTransport::Impl {
         std::shared_ptr<ub::UbEndpoint> endpoint;
         auto status = endpoints->getOrCreate(key, context_it->second, endpoint);
         if (status.ok()) status = endpoint->bind(request);
+        // A peer restart or a rebuilt physical target changes the RM
+        // publication. Replace just the conflicting generation in this RPC.
+        if (params.reliable_device && !status.ok() && endpoint &&
+            endpoint->ready() && endpoints->retire(endpoint)) {
+            status = endpoints->getOrCreate(key, context_it->second, endpoint);
+            if (status.ok()) status = endpoint->bind(request);
+        }
         if (status.ok()) {
             status = endpoint->makeBootstrapDesc(
                 local_segment_name, request.peer_nic_path,
@@ -619,6 +678,8 @@ struct UbTransport::Impl {
     // lifecycle state; each component guards its own internals.
     mutable std::shared_mutex lifecycle_mutex;
     std::shared_ptr<ub::UrmaAdapter> adapter;
+    ub::ReliabilityBinding reliability;
+    std::unique_ptr<ub::PeerControl> peer_control;
     bool adapter_initialized{false};
     bool callback_installed{false};
     std::atomic<bool> installed{false};

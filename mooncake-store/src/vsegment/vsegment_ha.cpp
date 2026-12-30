@@ -128,6 +128,7 @@ ErrorCode OrderedOpLogVSegmentCommitter::CommitDeferred(
     pt_delta.Start();
     auto previous = last_states_.find(state.partition_id);
     if (previous == last_states_.end() ||
+        previous->second.route_epoch != state.route_epoch ||
         previous->second.metadata_revision + 1 != state.metadata_revision) {
         record.full_state = true;
         record.state = state;

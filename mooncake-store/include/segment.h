@@ -207,6 +207,17 @@ class ScopedSegmentAccess {
     bool IsSegmentAllocatable(const std::string& segment_name) const;
 
     /**
+     * @brief Open or close a mounted segment for new allocations.
+     *
+     * Only the registration's drain gate moves: existing buffers, the
+     * segment's identity and its owner session are untouched, so a segment
+     * closed here can be reopened by a later remount without invalidating
+     * anything a reader already holds. Used to keep a freshly mounted segment
+     * out of the allocation pool until its CVM publication is confirmed.
+     */
+    ErrorCode SetSegmentAllocatable(const UUID& segment_id, bool allocatable);
+
+    /**
      * @brief Query the lifecycle status of a segment by name.
      */
     ErrorCode GetSegmentStatusByName(const std::string& segment_name,

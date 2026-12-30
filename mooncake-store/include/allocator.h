@@ -135,6 +135,12 @@ class AllocatedBuffer {
 
     [[nodiscard]] std::string getSegmentName() const noexcept;
 
+    // The id of the segment this buffer was carved from; empty unless a
+    // registered segment allocated it.
+    [[nodiscard]] const std::string& getSegmentId() const noexcept {
+        return segment_id_;
+    }
+
     // The endpoint a reader transfers from, as get_descriptor() reports it.
     [[nodiscard]] std::string getTransportEndpoint(
         std::optional<SegmentLocality>* locality = nullptr) const;
@@ -162,6 +168,9 @@ class AllocatedBuffer {
     // immutable.
     SegmentLifetime segment_lifetime_;
     std::string segment_name_;
+    // Bound together with the segment lifetime by the registration that
+    // allocated the buffer.
+    std::string segment_id_;
     void* buffer_ptr_{nullptr};
     std::size_t size_{0};
     // The protocol a reader routes by, as get_descriptor() reports it: the

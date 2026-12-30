@@ -3,6 +3,7 @@
 #include <glog/logging.h>
 #include <ylt/util/tl/expected.hpp>
 
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -63,6 +64,21 @@ class EtcdHelper {
      * @param revision_id: Output param, the create revision id of the key.
      * @return: Error code.
      */
+    // read_revision is also available when the key is absent.
+    static bool ProbeQuorum(std::string_view key, int timeout_ms);
+    static tl::expected<bool, ErrorCode> HasNoSpaceAlarm(int timeout_ms);
+    struct BackendUsageSample {
+        uint64_t max_bytes{0};
+        int successful{0};
+        int total{0};
+    };
+    static BackendUsageSample SampleBackendUsage(int timeout_ms);
+    static tl::expected<uint64_t, ErrorCode> MaxBackendBytes(int timeout_ms);
+    static ErrorCode GetRevisioned(std::string_view key, bool serializable,
+                                   std::string& value,
+                                   EtcdRevisionId& mod_revision,
+                                   EtcdRevisionId& read_revision);
+
     static ErrorCode CreateWithLease(const char* key, const size_t key_size,
                                      const char* value, const size_t value_size,
                                      EtcdLeaseId lease_id,
@@ -104,6 +120,7 @@ class EtcdHelper {
         kKeyNotExists = 1,
         // Compare the key's creation revision to expected_revision.
         kCreateRevisionEquals = 2,
+        kModRevisionEquals = 3,
     };
 
     struct TxnCompare {
@@ -118,6 +135,7 @@ class EtcdHelper {
         std::string key;
         std::string value;
         bool preserve_lease{false};
+        EtcdLeaseId lease_id{0};
     };
 
     /*
@@ -168,6 +186,7 @@ class EtcdHelper {
      * @return: Error code.
      */
     static ErrorCode KeepAlive(EtcdLeaseId lease_id);
+    static ErrorCode KeepAliveOnce(EtcdLeaseId lease_id, int timeout_ms);
 
     /*
      * @brief Cancel a lease keep alive. Returning error means
@@ -184,6 +203,8 @@ class EtcdHelper {
      * @param timeout_ms: Wait timeout in milliseconds.
      * @return: Error code.
      */
+    // Only confirms local cancellation registration. Use KeepAliveOnce to
+    // confirm a response from the etcd server.
     static ErrorCode WaitKeepAliveReady(EtcdLeaseId lease_id, int timeout_ms);
 
     /*
@@ -219,6 +240,11 @@ class EtcdHelper {
     static ErrorCode Create(const char* key, const size_t key_size,
                             const char* value, const size_t value_size);
 
+    static constexpr size_t kMaxBatchReadKeys = 96;
+    // One linearizable read-only transaction. Missing keys are omitted.
+    static ErrorCode GetKeysAsJson(std::span<const std::string> keys,
+                                   std::string& json);
+
     /*
      * @brief Range get in etcd and return result as a JSON array string.
      *        This avoids complex cross-language memory management for key/value
@@ -232,12 +258,17 @@ class EtcdHelper {
      * @param revision_id: Output etcd revision of this read
      * (resp.Header.Revision).
      */
-    static ErrorCode GetRangeAsJson(const char* start_key,
-                                    const size_t start_key_size,
-                                    const char* end_key,
-                                    const size_t end_key_size, size_t limit,
-                                    std::string& json,
-                                    EtcdRevisionId& revision_id);
+    static ErrorCode GetRangeAsJson(
+        const char* start_key, const size_t start_key_size, const char* end_key,
+        const size_t end_key_size, size_t limit, std::string& json,
+        EtcdRevisionId& revision_id, bool serializable = false);
+
+    // Optional fixed revision and key projection for a range snapshot.
+    static ErrorCode GetRangeAsJson(
+        const char* start_key, size_t start_key_size, const char* end_key,
+        size_t end_key_size, size_t limit, std::string& json,
+        EtcdRevisionId& revision_id, bool serializable,
+        EtcdRevisionId at_revision, bool keys_only);
 
     /*
      * @brief Get the first key with a given prefix (sorted by key).
@@ -276,9 +307,8 @@ class EtcdHelper {
 
     /*
      * @brief Watch all keys with a given prefix from a specific etcd revision.
-     *        Callback includes `mod_revision` for precise resume.
-     *        (Implementation may pass max(event.ModRevision,
-     * watchResp.Header.Revision).)
+     *        By default a callback may receive the watch response revision.
+     *        Pass event_revision=true for the key's own modification revision.
      * @param callback_func: void cb(void* ctx, const char* key, size_t
      * key_size, const char* value, size_t value_size, int event_type, int64_t
      * mod_revision) event_type: 0=PUT, 1=DELETE, 2=WATCH_BROKEN (watch ended;
@@ -288,7 +318,16 @@ class EtcdHelper {
         const char* prefix, const size_t prefix_size,
         EtcdRevisionId start_revision, void* callback_context,
         void (*callback_func)(void*, const char*, size_t, const char*, size_t,
-                              int, int64_t));
+                              int, int64_t),
+        bool event_revision = false);
+
+    // Prefix watch with an independent cancellation handle. Progress is
+    // reported only after the response's events have all been dispatched.
+    static ErrorCode WatchWithPrefixFromRevision(
+        std::string_view prefix, std::string_view handle,
+        EtcdRevisionId start_revision, void* callback_context,
+        void (*callback)(void*, const char*, size_t, const char*, size_t, int,
+                         int64_t));
 
     /*
      * @brief Cancel watching a prefix.
@@ -296,6 +335,14 @@ class EtcdHelper {
      * @param prefix_size: The size of the prefix in bytes.
      * @return: Error code.
      */
+    // Exact watch. The caller owns a unique cancellation handle. Types 3
+    // and 4 report compaction and progress, respectively.
+    static ErrorCode WatchKeyFromRevision(
+        std::string_view key, std::string_view handle,
+        EtcdRevisionId start_revision, void* callback_context,
+        void (*callback)(void*, const char*, size_t, const char*, size_t, int,
+                         int64_t));
+
     static ErrorCode CancelWatchWithPrefix(const char* prefix,
                                            const size_t prefix_size);
 
@@ -308,6 +355,12 @@ class EtcdHelper {
     static ErrorCode WaitWatchWithPrefixStopped(const char* prefix,
                                                 const size_t prefix_size,
                                                 int timeout_ms);
+
+    // Cancels the watch and drains its callback before waiting up to
+    // timeout_ms for the Go goroutine. The callback context can be released
+    // after this call even on timeout. Call from outside the watch callback.
+    static ErrorCode StopWatchWithPrefix(const std::string& prefix,
+                                         int timeout_ms);
 
    private:
     // Variables that are used to ensure the etcd client

@@ -6,10 +6,11 @@ namespace mooncake {
 
 SegmentAllocatorRegistration::SegmentAllocatorRegistration(
     std::shared_ptr<BufferAllocatorBase> allocator, SegmentLifetime lifetime,
-    bool allocatable)
+    std::string segment_id, bool allocatable)
     : allocator_(std::move(allocator)),
       allocatable_(allocatable),
-      lifetime_(std::move(lifetime)) {}
+      lifetime_(std::move(lifetime)),
+      segment_id_(std::move(segment_id)) {}
 
 bool SegmentAllocatorRegistration::IsAllocatable() const noexcept {
     return allocatable_.load(std::memory_order_acquire) &&
@@ -28,7 +29,7 @@ std::unique_ptr<AllocatedBuffer> SegmentAllocatorRegistration::Allocate(
     if (!IsAllocatable()) {
         return nullptr;
     }
-    buffer->bindSegmentLifetime(lifetime_);
+    BindBuffer(*buffer);
     return buffer;
 }
 
@@ -41,7 +42,8 @@ std::shared_ptr<SegmentAllocatorRegistration>
 SegmentAllocatorRegistration::WithAllocator(
     std::shared_ptr<BufferAllocatorBase> replacement) const {
     return std::shared_ptr<SegmentAllocatorRegistration>(
-        new SegmentAllocatorRegistration(std::move(replacement), lifetime_));
+        new SegmentAllocatorRegistration(std::move(replacement), lifetime_,
+                                         segment_id_));
 }
 
 std::shared_ptr<SegmentAllocatorRegistration>
@@ -58,11 +60,13 @@ SegmentAllocatorRegistration::ReplaceClientSession(
     Invalidate();
     return std::shared_ptr<SegmentAllocatorRegistration>(
         new SegmentAllocatorRegistration(
-            std::move(allocator), std::move(next_lifetime), allocatable));
+            std::move(allocator), std::move(next_lifetime), segment_id_,
+            allocatable));
 }
 
 void SegmentAllocatorRegistration::BindBuffer(AllocatedBuffer& buffer) const {
     buffer.bindSegmentLifetime(lifetime_);
+    buffer.segment_id_ = segment_id_;
 }
 
 void SegmentAllocatorRegistration::SetAllocatable(bool allocatable) noexcept {

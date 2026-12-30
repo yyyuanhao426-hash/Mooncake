@@ -3,7 +3,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -18,10 +17,32 @@
 
 namespace mooncake {
 
+struct RejectedOpLogEntry {
+    size_t index;
+    ErrorCode error;
+};
+
 struct OrderedOpLogWriterConfig {
     size_t max_entries_per_batch{1024};
+    // Optional approximate upper bound for one persisted batch. A commit
+    // group larger than this bound is rejected rather than split.
+    size_t max_batch_bytes{0};
     DurablePrefix initial_durable_prefix{};
     std::chrono::milliseconds retry_timeout{0};
+    std::function<ErrorCode(OpLogEntry&)> prepare_entry;
+    bool buffer_during_retry{false};
+    size_t max_buffered_bytes{0};
+    // Identify entries that cannot be committed, allowing other streams
+    // in the same batch to proceed. Atomic groups are rejected together.
+    std::function<tl::expected<std::vector<RejectedOpLogEntry>, ErrorCode>(
+        const OpLogBatchRecord&)>
+        find_rejected_entries;
+    // Runs on the writer thread after explicit rejection, including atomic
+    // group members. Must not wait for the writer or take an object lock.
+    std::function<void(const OpLogEntry&, ErrorCode)> on_rejected;
+    // Reserved and committed slots waiting to be sealed. Zero uses the batch
+    // entry limit, preserving the historical behavior.
+    size_t max_pending_entries{0};
 };
 
 enum class OrderedOpLogWriterTerminalReason {
@@ -102,6 +123,7 @@ class OrderedOpLogWriter {
     // Return a future for durability, independently of callback completion,
     // without blocking the calling thread. An already-covered sequence is
     // immediately ready with OK, even after terminal failure or Stop().
+    // Rejected entries complete with the error for their partition or group.
     // Otherwise, terminal failure completes it with the terminal error, and
     // Stop() completes it with UNAVAILABLE_IN_CURRENT_STATUS. Promises are
     // fulfilled outside the writer mutex. Callers can co_await the future and
@@ -109,8 +131,11 @@ class OrderedOpLogWriter {
     async_simple::Future<ErrorCode> AwaitDurable(uint64_t sequence);
 
     bool IsAccepting() const;
+    bool IsPartitionDrained(uint32_t partition_id) const;
     bool IsCallbackThread() const;
     // Waits for storage durability, independently of the callback queue.
+    // SubMaster sequences are local completion tokens. Rejected entries
+    // return their own error even after the local watermark passes them.
     ErrorCode WaitDurable(uint64_t sequence_id,
                           std::chrono::milliseconds warning_interval);
     ErrorCode LastError() const;

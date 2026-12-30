@@ -451,7 +451,9 @@ HA leadership and metadata replication are configured separately:
 - `--enable_oplog`: Enable the primary OpLog writer and standby reader. Defaults to `false`.
 - `--etcd_max_send_message_bytes`: Outgoing gRPC message limit for the HA store etcd client, in bytes. Defaults to `2097152` (2 MiB) and must be positive. For a server configured with `--max-request-bytes=16777216`, use `--etcd_max_send_message_bytes=16777216` and keep serialized batches below that request budget. The setting is applied before the first connection and reused by reset and keepalive clients; it does not change the server limit, receive limit, Transfer Engine client, or snapshot client. The YAML/JSON configuration key is also `etcd_max_send_message_bytes`; an explicitly supplied CLI flag overrides it.
 - `--enable_oplog_snapshot`: Enable standby-generated snapshots for batch OpLog recovery. Defaults to `false`; requires `enable_oplog=true`, HA with etcd, a valid snapshot object store, and a persistent `MOONCAKE_SNAPSHOT_LOCAL_PATH` when using `local`.
-- With `enable_oplog_snapshot=true`, each successful publication also attempts batch OpLog pruning under the same maintenance lease. Pruning requires two independently validated snapshots: it publishes a monotonic `compaction_floor` at the fallback snapshot's batch ID before deleting covered batches. The first snapshot does not prune. GC or pruning failures keep the published snapshot successful; failed deletions can be retried after a later successful publication.
+- In single-master HA, each successful publication attempts batch OpLog pruning under the same maintenance lease. SubMaster HA attempts pruning only when the partition snapshots are in shared storage. Pruning requires two independently validated snapshots: it publishes a monotonic `compaction_floor` at the fallback snapshot's batch ID before deleting covered batches. The first snapshot does not prune. GC or pruning failures keep the published snapshot successful; failed deletions can be retried after a later successful publication.
+- For SubMaster HA, snapshots, recovery pointers, and compaction floors are per partition. With snapshots enabled, the default object store is `local`. Set `MOONCAKE_SNAPSHOT_LOCAL_PATH` to a persistent directory on each SubMaster. The executor writes to its local disk and publishes `latest` and `fallback`. OpLog history is kept so another owner can recover if those files are unavailable. A partition with an existing nonzero compaction floor keeps its published recovery pointers in local-only mode.
+- To enable SubMaster pruning, configure a common S3 bucket or mount the same shared filesystem on all SubMasters and set `MOONCAKE_SUBMASTER_SNAPSHOT_LOCAL_SHARED=1` on each. When migrating from independent disks, copy the artifacts referenced by each partition's latest and fallback pointers to the shared storage first.
 - Before enabling this mode, every standby that may be promoted must support compaction-floor rebootstrap. Once pruning has started, rollback requires a binary that understands the batch snapshot and floor protocol. This maintenance does not perform etcd MVCC compaction/defragmentation or delete legacy snapshot/OpLog data.
 - `--snapshot_chunk_object_count`: Maximum objects written to one batch OpLog snapshot chunk. Defaults to `1000000`; must be greater than zero when `enable_oplog_snapshot=true`.
 - `--oplog_poll_interval_ms`: Base polling and retry delay for the batch standby, in milliseconds.
@@ -474,6 +476,47 @@ The new path stores immutable artifacts below a cluster-specific batch OpLog
 snapshot root. It restores `latest`, then `fallback`, then a proven complete
 OpLog and replays only the suffix after the snapshot cursor. It remains
 non-serving if recovery cannot prove a complete state.
+
+### Submaster HA
+
+Start submasters with `--enable_ha=true`, `--ha_mode=submaster`,
+`--ha_backend_type=etcd`, and `--enable_oplog=true`. Use a shared
+`--cluster_id` and give each submaster a reachable address. Enable
+`--enable_oplog_snapshot=true` with a shared snapshot object store to add
+partition snapshots to OpLog and local checkpoint recovery. After three failed
+publication attempts for a job, the executor reports it as failed. The CVM
+leader releases its scheduling slot and gives the partition a one-minute
+cooldown before scheduling a new job.
+
+Submaster clusters use 1024 fixed partitions. CVM assigns them to registered
+members. Use `--expected_submaster_count` to set the minimum membership
+size used to calculate the control-plane quorum.
+
+To operate an existing rank-based namespace, set
+`MOONCAKE_ENABLE_LEGACY_SUBMASTER_LAYOUT=1` on the Submasters and clients
+that connect to it. The compatibility path reads the persisted rank group
+and hash counts. For namespaces created with a custom hash width, keep the
+original `MC_STORE_PARTITION_SLOT_COUNT` setting on all participants.
+If that namespace has no route table yet, clients read the
+rank assignments and derive the historic hash ring when those assignments
+are absent. The opt-in leaves fixed-layout namespaces on their route table.
+A newly initialized namespace always uses the fixed layout.
+
+Use `GET /partitions` for partition ownership and migration diagnostics.
+
+For `POST /rebalance?dry_run=true`, query the CVM leader. The JSON array
+contains up to one move from the latest scheduler evaluation.
+`X-Mooncake-Rebalance-Status` reports a pause, an incomplete view, a full
+migration budget, or other scheduling conditions. Automatic moves pause when
+live cross-host standby coverage falls below half of the configured copies.
+Manual migration and fault takeover continue under their normal rules.
+
+The master Prometheus endpoint exposes `ha_submaster_*` metrics. Assignment,
+standby coverage, and the observed prune backlog are leader gauges. Snapshot
+degradation is reported by the affected executor. Cold starts, blocked
+recoveries, failed snapshot jobs, and route handoff times are recorded as
+process counters. A cold start requires a valid durable cursor so the same
+partition stream can advance without overwriting earlier batches.
 
 ### Standby Bootstrap
 
@@ -901,7 +944,7 @@ mooncake_master \
 | `--enable_oplog_snapshot` | `false` | Enable standby-generated batch OpLog snapshots |
 | `--snapshot_chunk_object_count` | `1000000` | Maximum objects per batch snapshot chunk |
 | `--snapshot_interval_seconds` | `600` (10 min) | Interval between standby batch snapshots |
-| `--snapshot_object_store_type` | required | Object store: `local` or `s3` |
+| `--snapshot_object_store_type` | `local` for SubMaster HA | Object store type, `local` or `s3`. Single-master HA requires an explicit value. |
 
 **Environment variable:** `MOONCAKE_SNAPSHOT_LOCAL_PATH` (required when `--snapshot_object_store_type=local`) — persistent directory for batch snapshots.
 
