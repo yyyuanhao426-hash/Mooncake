@@ -203,6 +203,7 @@ class UbTransport : public Transport {
     void* staging_pool_base_ = nullptr;
     size_t staging_pool_size_ = 0;
     size_t staging_pool_offset_ = 0;
+    bool staging_pool_pinned_ = false;
     std::deque<std::pair<void*, size_t>> staging_free_list_;
     std::mutex staging_state_mutex_;
     std::unordered_map<TransferTask*, std::shared_ptr<StagingState>>

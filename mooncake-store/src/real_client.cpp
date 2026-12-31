@@ -36,6 +36,9 @@
 
 #include "mooncake_logging.h"
 #include "request_timing.h"
+#if defined(USE_CUDA)
+#include <cuda_runtime_api.h>
+#endif
 
 #include "real_client.h"
 #include "breakdown_format.h"
@@ -793,6 +796,11 @@ inline tl::expected<void, ErrorCode> gather_maybe_device_to_host(
     return {};
 }
 
+inline bool StagingPoolPinRequested() {
+    const char *value = std::getenv("MC_UB_STAGING_POOL_PIN");
+    return value != nullptr && std::string(value) == "1";
+}
+
 #if defined(USE_NOF) && defined(USE_NOF_URMA)
 inline bool NofEndpointIsUrma(const std::string &te_endpoint) {
     return te_endpoint.find("trtype:URMA") != std::string::npos;
@@ -801,6 +809,13 @@ inline bool NofEndpointIsUrma(const std::string &te_endpoint) {
 inline bool NofGpuStagingFallbackEnabled() {
     const char *value = std::getenv("MC_NOF_GPU_STAGING_FALLBACK");
     return value != nullptr && std::string(value) == "1";
+}
+
+// When gpu_mode=staging is requested (bench sets MC_UB_GPU_MODE=staging),
+// NoF reads must go through host staging + H2D copy instead of NoF GPU Direct.
+inline bool NofStagingRequested() {
+    const char *value = std::getenv("MC_UB_GPU_MODE");
+    return value != nullptr && std::string(value) == "staging";
 }
 #endif
 
@@ -1710,6 +1725,26 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     } else {
         LOG(INFO) << "Local buffer size is 0, skip registering local memory";
     }
+#if defined(USE_CUDA)
+    if (StagingPoolPinRequested() && client_buffer_allocator_ &&
+        client_buffer_allocator_->size() > 0 &&
+        client_buffer_allocator_->getBase()) {
+        cudaError_t err = cudaHostRegister(
+            client_buffer_allocator_->getBase(),
+            client_buffer_allocator_->size(), cudaHostRegisterPortable);
+        if (err == cudaSuccess) {
+            client_buffer_pool_pinned_ = true;
+            LOG(INFO) << "[staging-pin] cudaHostRegister client buffer pool OK "
+                         "size="
+                      << client_buffer_allocator_->size();
+        } else {
+            LOG(WARNING) << "[staging-pin] cudaHostRegister client buffer pool "
+                            "failed: "
+                         << cudaGetErrorString(err)
+                         << ", continuing with pageable memory";
+        }
+    }
+#endif
 
     // If global_segment_size is 0, skip mount segment. Transports with a
     // registration limit split it into balanced chunks; other transports use
@@ -2628,6 +2663,11 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
             cleanup_error = nof_rc;
         }
     }
+#if defined(USE_NOF) && defined(USE_NOF_URMA)
+    // NoF I/O is drained; release the host staging pool URMA registrations
+    // before the allocator backing the pool is freed below.
+    ReleaseNofHostStagingPoolRegistrations();
+#endif
     for (auto it = egm_segment_ptrs_.rbegin(); it != egm_segment_ptrs_.rend();
          ++it) {
         auto &owner = *it;
@@ -2644,6 +2684,18 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     egm_segment_ptrs_.clear();
     ReleaseAllMountedSegmentRecords();
     ReleaseAllAllocatedSegmentRecords();
+#if defined(USE_CUDA)
+    if (client_buffer_pool_pinned_ && client_buffer_allocator_) {
+        cudaError_t err =
+            cudaHostUnregister(client_buffer_allocator_->getBase());
+        if (err != cudaSuccess) {
+            LOG(WARNING) << "[staging-pin] cudaHostUnregister client buffer "
+                            "pool failed: "
+                         << cudaGetErrorString(err);
+        }
+        client_buffer_pool_pinned_ = false;
+    }
+#endif
     client_buffer_allocator_.reset();
     port_binder_.reset();
     const bool setup_segments_safe_to_free = ReleasePinnedRegionsForFree(
@@ -2725,6 +2777,36 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     if (cleanup_error != ErrorCode::OK) return tl::unexpected(cleanup_error);
     return {};
 }
+
+#if defined(USE_NOF) && defined(USE_NOF_URMA)
+void RealClient::EnsureNofHostStagingPoolRegistered(
+    const std::string &endpoint) {
+    if (!nof_runtime_.initiator || !client_buffer_allocator_) return;
+    void *base = client_buffer_allocator_->getBase();
+    const size_t size = client_buffer_allocator_->size();
+    if (!base || size == 0) return;
+    std::lock_guard<std::mutex> lock(nof_host_staging_pool_mutex_);
+    auto [it, inserted] =
+        nof_host_staging_pool_tokens_.emplace(endpoint, nullptr);
+    if (!inserted) return;
+    auto token = nof_runtime_.initiator->RegisterMemoryForEndpoint(
+        endpoint, base, size);
+    if (!token) {
+        LOG(WARNING) << "[nof-staging] host staging pool registration failed "
+                        "endpoint="
+                     << endpoint << " size=" << size;
+        return;
+    }
+    it->second = std::move(token);
+    LOG(INFO) << "[nof-staging] host staging pool registered endpoint="
+              << endpoint << " size=" << size;
+}
+
+void RealClient::ReleaseNofHostStagingPoolRegistrations() {
+    std::lock_guard<std::mutex> lock(nof_host_staging_pool_mutex_);
+    nof_host_staging_pool_tokens_.clear();
+}
+#endif
 
 ErrorCode RealClient::CleanupNofRegisteredBuffers() {
     if (!nof_runtime_.initiator) {
@@ -6019,6 +6101,52 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
         void *dst = static_cast<char *>(buffer) + dst_offset;
         if (runtime_accelerator.FindDeviceForPointer(dst)) {
 #if defined(USE_NOF) && defined(USE_NOF_URMA)
+            const bool nof_host_staging =
+                NofStagingRequested() && replica.is_nof_replica();
+            if (nof_host_staging) {
+                static std::atomic<bool> nof_staging_logged{false};
+                if (!nof_staging_logged.exchange(true)) {
+                    LOG(INFO) << "[nof-staging] MC_UB_GPU_MODE=staging: NoF "
+                                 "read bypasses GPU-direct, using host staging";
+                }
+                if (!client_buffer_allocator_) {
+                    LOG(ERROR) << "Client buffer allocator is not provided";
+                    return tl::unexpected(ErrorCode::INVALID_PARAMS);
+                }
+                if (nof_runtime_.initiator) {
+                    EnsureNofHostStagingPoolRegistered(
+                        replica.get_nof_descriptor()
+                            .buffer_descriptor.transport_endpoint_);
+                }
+                auto alloc_result =
+                    client_buffer_allocator_->allocate(total_size);
+                if (!alloc_result) {
+                    LOG(ERROR) << "Failed to allocate temp buffer for NoF "
+                                  "staging read, key: "
+                               << key << ", size: " << total_size;
+                    return tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+                }
+                BufferHandle tmp_handle(std::move(*alloc_result));
+                std::vector<mooncake::Slice> tmp_slices;
+                allocateSlices(tmp_slices, replica, tmp_handle.ptr());
+                auto filtered_qr =
+                    FilterQueryResult(query_result, replica, verify_checksum);
+                auto get_result =
+                    client_->Get(key, filtered_qr, tmp_slices);
+                if (!get_result) {
+                    LOG(ERROR) << "Get failed for NoF staging key: " << key
+                               << " with error: "
+                               << toString(get_result.error());
+                    return tl::unexpected(get_result.error());
+                }
+                if (auto r = scatter_host_to_maybe_device(
+                        dst, tmp_handle.ptr(), total_size,
+                        "NoF staging read, key: " + key);
+                    !r) {
+                    return tl::unexpected(r.error());
+                }
+                return static_cast<int64_t>(total_size);
+            }
             if (replica.is_nof_replica() && nof_runtime_.initiator &&
                 NofEndpointIsUrma(replica.get_nof_descriptor()
                                       .buffer_descriptor.transport_endpoint_)) {
@@ -8276,6 +8404,29 @@ RealClient::batch_get_into_internal(
             results[i] = static_cast<int64_t>(total_size);
             continue;
         }
+#if defined(USE_NOF) && defined(USE_NOF_URMA)
+        if (NofStagingRequested() && replica.is_nof_replica()) {
+            auto runtime_accelerator =
+                device::GetAcceleratorRegistry().RuntimeAccelerators();
+            if (runtime_accelerator.FindDeviceForPointer(buffers[i])) {
+                // gpu_mode=staging: NoF reads bypass GPU Direct. Read into a
+                // host temp buffer from the client staging pool, then copy to
+                // the device destination (mirrors execute_ranged_read).
+                EnsureNofHostStagingPoolRegistered(
+                    replica.get_nof_descriptor()
+                        .buffer_descriptor.transport_endpoint_);
+                disk_operations.emplace_back(
+                    DiskKeyInfo{.key = key,
+                                .original_index = i,
+                                .query_result = std::move(query_result_values),
+                                .replica = replica,
+                                .dst_buffer = buffers[i],
+                                .total_size = total_size});
+                results[i] = static_cast<int64_t>(total_size);
+                continue;
+            }
+        }
+#endif
         // MEMORY / NOF: RDMA directly to user buffer. DFS into host memory:
         // the fs adapter reads directly to user buffer.
         // nof_count / dfs_direct_count keep the mem/nof/disk split in the
@@ -8386,6 +8537,13 @@ RealClient::batch_get_into_internal(
     }
 
     // ---- File-backed replicas: BatchGet into temp buffers, then scatter ----
+    // Also serves NoF staging reads: they use the same host temp buffer +
+    // scatter path when gpu_mode=staging and the destination is on a device.
+    auto temp_read_replica_type = [](const Replica::Descriptor &replica)
+        -> const char * {
+        if (replica.is_nof_replica()) return "NoF staging";
+        return replica.is_dfs_replica() ? "DFS" : "DISK";
+    };
     if (!disk_operations.empty()) {
         std::vector<std::string> disk_batch_keys;
         std::vector<QueryResult> disk_batch_qrs;
@@ -8401,8 +8559,7 @@ RealClient::batch_get_into_internal(
         for (const size_t di : disk_dedup.primaries) {
             auto &op = disk_operations[di];
             const auto &replica = op.replica;
-            const char *replica_type =
-                replica.is_dfs_replica() ? "DFS" : "DISK";
+            const char *replica_type = temp_read_replica_type(replica);
             auto alloc_result =
                 client_buffer_allocator_->allocate(op.total_size);
             if (!alloc_result) {
@@ -8433,8 +8590,7 @@ RealClient::batch_get_into_internal(
                 const auto &key = disk_batch_keys[di];
                 auto &op = disk_operations[disk_batch_indices[di]];
                 auto handle_it = disk_temp_handles.find(key);
-                const char *replica_type =
-                    op.replica.is_dfs_replica() ? "DFS" : "DISK";
+                const char *replica_type = temp_read_replica_type(op.replica);
                 if (!disk_results[di]) {
                     LOG(ERROR)
                         << replica_type << " BatchGet failed for key '" << key
@@ -8466,7 +8622,8 @@ RealClient::batch_get_into_internal(
                 .primary_bytes = primary_op.total_size,
                 .copy = [&disk_temp_handles, dst = dup_op.dst_buffer,
                          size = dup_op.total_size, key = dup_op.key,
-                         is_dfs = dup_op.replica.is_dfs_replica()]()
+                         replica_type =
+                             temp_read_replica_type(dup_op.replica)]()
                     -> tl::expected<void, ErrorCode> {
                     auto handle_it = disk_temp_handles.find(key);
                     if (handle_it == disk_temp_handles.end()) {
@@ -8475,8 +8632,8 @@ RealClient::batch_get_into_internal(
                     }
                     return CopyMaybeDevice(
                         dst, handle_it->second->ptr(), size,
-                        std::string(is_dfs ? "DFS" : "DISK") +
-                            " duplicate read, key: " + key);
+                        std::string(replica_type) + " duplicate read, key: " +
+                            key);
                 }});
         }
         FanOutDuplicates(dup_jobs, results);
@@ -10114,9 +10271,28 @@ RealClient::batch_get_into_multi_buffers_internal(
         }
         // Create slices for this key's buffer
         const auto &buffers = all_buffers[i];
+        bool nof_host_staging = false;
+#if defined(USE_NOF) && defined(USE_NOF_URMA)
+        if (NofStagingRequested() && replica.is_nof_replica()) {
+            auto runtime_accelerator =
+                device::GetAcceleratorRegistry().RuntimeAccelerators();
+            for (void *buf : buffers) {
+                if (runtime_accelerator.FindDeviceForPointer(buf)) {
+                    nof_host_staging = true;
+                    break;
+                }
+            }
+            if (nof_host_staging) {
+                EnsureNofHostStagingPoolRegistered(
+                    replica.get_nof_descriptor()
+                        .buffer_descriptor.transport_endpoint_);
+            }
+        }
+#endif
         std::vector<Slice> key_slices;
         key_slices.reserve(buffers.size());
-        if (replica.is_memory_replica() || replica.is_nof_replica() ||
+        if (replica.is_memory_replica() ||
+            (replica.is_nof_replica() && !nof_host_staging) ||
             (replica.is_dfs_replica() &&
              can_use_direct_dfs_read(replica, buffers))) {
             // MEMORY / NOF: RDMA directly to the user buffers. DFS into host
@@ -10125,9 +10301,11 @@ RealClient::batch_get_into_multi_buffers_internal(
                 key_slices.emplace_back(Slice{buffers[j], sizes[j]});
             }
         } else if (replica.is_local_disk_replica() ||
-                   replica.is_disk_replica() || replica.is_dfs_replica()) {
+                   replica.is_disk_replica() || replica.is_dfs_replica() ||
+                   nof_host_staging) {
             // LOCAL_DISK: GPU buffers passed directly as scatter-gather slices
-            // (zero-copy). DISK/DFS use a contiguous temp buffer at read time.
+            // (zero-copy). DISK/DFS and NoF staging reads use a contiguous
+            // host temp buffer at read time, then copy to the destinations.
             if (valid_local_disk_ops.count(key)) {
                 // Duplicate key: the first occurrence stays the transfer
                 // primary; its verified bytes fan out to this duplicate's
@@ -10323,7 +10501,14 @@ RealClient::batch_get_into_multi_buffers_internal(
         }
 
         // DISK/DFS: one batched BatchGet into temp buffers, then scatter.
+        // NoF staging reads share this path when the destinations are on a
+        // device.
         {
+            auto temp_read_replica_type = [](const Replica::Descriptor &replica)
+                -> const char * {
+                if (replica.is_nof_replica()) return "NoF staging";
+                return replica.is_dfs_replica() ? "DFS" : "DISK";
+            };
             // Scatter temp buffer -> user multi_buffers (GPU or host).
             // Returns false and sets results[original_index] on error.
             auto scatter_to_buffers = [&](const std::string &key, char *src,
@@ -10336,7 +10521,7 @@ RealClient::batch_get_into_multi_buffers_internal(
                                  static_cast<size_t>(op.total_size - offset));
                     void *dst = op.buffers[j];
                     const char *replica_type =
-                        op.replica.is_dfs_replica() ? "DFS" : "DISK";
+                        temp_read_replica_type(op.replica);
                     if (auto r = scatter_host_to_maybe_device(
                             dst, src + offset, sz,
                             std::string(replica_type) +
@@ -10362,8 +10547,7 @@ RealClient::batch_get_into_multi_buffers_internal(
             for (auto &[key, op] : valid_local_disk_ops) {
                 if (op.is_local_disk) continue;
                 const auto &replica = op.replica;
-                const char *replica_type =
-                    replica.is_dfs_replica() ? "DFS" : "DISK";
+                const char *replica_type = temp_read_replica_type(replica);
                 auto alloc_result =
                     client_buffer_allocator_->allocate(op.total_size);
                 if (!alloc_result) {
@@ -10396,7 +10580,7 @@ RealClient::batch_get_into_multi_buffers_internal(
                     auto &op = valid_local_disk_ops.at(key);
                     auto handle_it = temp_handles.find(key);
                     const char *replica_type =
-                        op.replica.is_dfs_replica() ? "DFS" : "DISK";
+                        temp_read_replica_type(op.replica);
                     if (!disk_results[di]) {
                         LOG(ERROR)
                             << replica_type << " BatchGet failed for key '"
@@ -10428,7 +10612,8 @@ RealClient::batch_get_into_multi_buffers_internal(
                     .copy = [&temp_handles,
                              dst = SlicesFromBuffers(dup.buffers, dup.sizes),
                              size = dup.total_size, key = dup.key,
-                             is_dfs = primary_op.replica.is_dfs_replica()]()
+                             replica_type = temp_read_replica_type(
+                                 primary_op.replica)]()
                         -> tl::expected<void, ErrorCode> {
                         auto handle_it = temp_handles.find(key);
                         if (handle_it == temp_handles.end()) {
@@ -10440,7 +10625,7 @@ RealClient::batch_get_into_multi_buffers_internal(
                             {Slice{handle_it->second->ptr(),
                                    static_cast<size_t>(size)}},
                             size,
-                            std::string(is_dfs ? "DFS" : "DISK") +
+                            std::string(replica_type) +
                                 " duplicate read, key: " + key);
                     }});
             }

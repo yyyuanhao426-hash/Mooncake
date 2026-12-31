@@ -907,6 +907,15 @@ class RealClient : public PyClient {
     // nof_buffer_cleanup_failed_.
     ErrorCode CleanupNofRegisteredBuffers();
 
+#if defined(USE_NOF) && defined(USE_NOF_URMA)
+    // Registers the client host staging buffer pool with the NoF initiator for
+    // a URMA endpoint when gpu_mode=staging is requested. Idempotent per
+    // endpoint; registrations are released by
+    // ReleaseNofHostStagingPoolRegistrations() before the pool is freed.
+    void EnsureNofHostStagingPoolRegistered(const std::string &endpoint);
+    void ReleaseNofHostStagingPoolRegistrations();
+#endif
+
     tl::expected<bool, ErrorCode> isExist_internal(const std::string &key);
 
     std::vector<tl::expected<bool, ErrorCode>> batchIsExist_internal(
@@ -1360,6 +1369,19 @@ class RealClient : public PyClient {
     // Latched when teardown's NoF buffer cleanup failed: repeat teardown
     // calls retry the cleanup and keep reporting the failure until it heals.
     std::atomic<bool> nof_buffer_cleanup_failed_{false};
+    // Client host staging buffer pool pinned with cudaHostRegister when
+    // MC_UB_STAGING_POOL_PIN=1.
+    bool client_buffer_pool_pinned_{false};
+
+#if defined(USE_NOF) && defined(USE_NOF_URMA)
+    // NoF host staging pool registrations (one per endpoint) created under
+    // gpu_mode=staging. A null value marks an endpoint whose registration
+    // failed, so the failure is not retried on every read. The token deleters
+    // unregister the URMA memory regions when the map is cleared.
+    std::mutex nof_host_staging_pool_mutex_;
+    std::unordered_map<std::string, std::shared_ptr<void>>
+        nof_host_staging_pool_tokens_;
+#endif
 
     // Counts every LOCAL_DISK read served via peer offload-RPC.
     std::atomic<int64_t> offload_rpc_read_count_{0};
