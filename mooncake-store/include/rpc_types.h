@@ -62,6 +62,11 @@ struct ReplicaActionLease {
 YLT_REFL(ReplicaActionLease, proposal_id, lease_id, action, tenant_id, key,
          source_segment, target_segment, target_domain, version_epoch,
          expire_at_ms_epoch, task_id);
+namespace vsegment {
+// 条带成员的数据面后端：TRANSFER_ENGINE（注册内存段）或 NOF（NoF 段）。
+enum class PSegmentBackend : uint8_t { TRANSFER_ENGINE = 0, NOF = 1 };
+}  // namespace vsegment
+
 // Runtime-resolved location of one vsegment member. Only filled for vsegment
 // replicas; ordinary memory/NoF/disk replicas carry their own endpoint/base in
 // Replica::Descriptor.
@@ -71,9 +76,11 @@ struct VSegmentLayoutMember {
     uint64_t length{0};
     std::string endpoint;
     uint64_t base_address{0};
+    vsegment::PSegmentBackend backend{vsegment::PSegmentBackend::TRANSFER_ENGINE};
+    uint64_t io_alignment{1};
 };
 YLT_REFL(VSegmentLayoutMember, segment_id, base_offset, length, endpoint,
-         base_address);
+         base_address, backend, io_alignment);
 
 // Deduplicated per-vsegment layout carried alongside replica descriptors.
 // The layout is immutable; endpoint/base are runtime values resolved by the

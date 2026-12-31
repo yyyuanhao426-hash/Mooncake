@@ -1095,7 +1095,8 @@ class TransferSubmitter {
      */
     std::optional<TransferFuture> submitNofOperation(
         const AllocatedBuffer::Descriptor& handle, void* ptr, size_t size,
-        const TransferRequest::OpCode op_code);
+        const TransferRequest::OpCode op_code,
+        ErrorCode* error_out = nullptr);
 
     /**
      * @brief Submit transfer engine operation asynchronously

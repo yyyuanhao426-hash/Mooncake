@@ -516,11 +516,34 @@ class SpdkInitiator::Impl {
             // Connect OUTSIDE the mutex: spdk_nvme_probe may block for
             // seconds and would stall first-time opens of other endpoints.
             auto new_info = std::make_unique<ctrlr_info>();
-            const int rc = ConnectController(&tr.trid, new_info.get());
+            // The first controller attach on a fresh client process can hit a
+            // transient URMA qpair capsule error (EIO/err=-5). Retry once so a
+            // single first-connect glitch does not surface to the caller; the
+            // retry itself is counted for operators.
+            constexpr int kMaxAttachAttempts = 2;
+            constexpr auto kAttachRetryDelay = std::chrono::milliseconds(100);
+            int rc = 0;
+            for (int attempt = 1; attempt <= kMaxAttachAttempts; ++attempt) {
+                rc = ConnectController(&tr.trid, new_info.get());
+                if (rc == 0 && new_info->ctrlr != nullptr) {
+                    break;
+                }
+                LOG(WARNING) << "Failed to attach NoF controller endpoint="
+                             << tr_str << " rc=" << rc
+                             << " ctrlr=" << new_info->ctrlr
+                             << " attempt=" << attempt << "/"
+                             << kMaxAttachAttempts;
+                if (attempt < kMaxAttachAttempts) {
+                    attach_retry_count_.fetch_add(1, std::memory_order_relaxed);
+                    std::this_thread::sleep_for(kAttachRetryDelay);
+                }
+            }
             if (rc != 0 || new_info->ctrlr == nullptr) {
                 LOG(ERROR) << "Failed to attach NoF controller endpoint="
                            << tr_str << " rc=" << rc
-                           << " ctrlr=" << new_info->ctrlr;
+                           << " ctrlr=" << new_info->ctrlr
+                           << " after_retries="
+                           << (kMaxAttachAttempts - 1);
                 return nullptr;
             }
             bool detach_duplicate = false;
@@ -590,6 +613,10 @@ class SpdkInitiator::Impl {
             ns_seg[tr.ns] = std::move(new_seg);
         }
         return seg_handle;
+    }
+
+    uint64_t AttachRetryCount() const {
+        return attach_retry_count_.load(std::memory_order_relaxed);
     }
 
     uint32_t GetBlockSize(const NofSegmentHandle* handle) {
@@ -1256,6 +1283,7 @@ class SpdkInitiator::Impl {
     std::mutex env_mutex_;
     std::map<std::string, std::unique_ptr<ctrlr_info>> connected_ctrlrs_;
     std::mutex ctrlrs_mutex_;
+    std::atomic<uint64_t> attach_retry_count_{0};
     std::map<std::string, std::unique_ptr<ProbeBuffer>> probe_buffers_;
     std::mutex probe_buffers_mutex_;
     NofProbeContextPool probe_pool_;
@@ -1285,6 +1313,10 @@ NofSegmentHandle* SpdkInitiator::OpenSegment(const std::string& tr_str) {
 bool SpdkInitiator::ProbeSegment(const std::string& tr_str, uint32_t timeout_ms,
                                  std::string* error_reason) {
     return impl_->ProbeSegment(tr_str, timeout_ms, error_reason);
+}
+
+uint64_t SpdkInitiator::AttachRetryCount() const {
+    return impl_->AttachRetryCount();
 }
 
 uint32_t SpdkInitiator::GetBlockSize(const NofSegmentHandle* handle) {

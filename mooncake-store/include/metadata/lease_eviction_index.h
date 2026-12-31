@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -53,8 +54,14 @@ class LeaseEvictionIndex final : public EvictionIndex {
    public:
     static constexpr Clock::duration kBucketWidth =
         std::chrono::milliseconds(100);
+    // Optional per-replica predicate replacing the default memory-replica
+    // check, so a namespace can also file memory-medium vsegment replicas
+    // (and keep NoF-medium ones out).
+    using ReplicaQualifier = std::function<bool(const Replica&)>;
 
-    LeaseEvictionIndex() : EvictionIndex(/*observes_reads=*/false) {}
+    explicit LeaseEvictionIndex(ReplicaQualifier replica_qualifier = {})
+        : EvictionIndex(/*observes_reads=*/false),
+          replica_qualifier_(std::move(replica_qualifier)) {}
 
     // Whether eviction may ever take memory from `metadata`.
     [[nodiscard]] static bool Qualifies(const ObjectMetadata& metadata) {
@@ -64,11 +71,20 @@ class LeaseEvictionIndex final : public EvictionIndex {
                });
     }
 
+    [[nodiscard]] bool QualifiesForIndex(
+        const ObjectMetadata& metadata) const {
+        if (metadata.IsHardPinned()) return false;
+        if (!replica_qualifier_) return Qualifies(metadata);
+        return metadata.HasReplica([this](const Replica& replica) {
+            return replica_qualifier_(replica);
+        });
+    }
+
     void OnRead(const route::ReadGuard&) override {}
 
     void OnWrite(const route::WriteGuard& guard) override {
         route::SlotOwnerState& owner = guard.owner_state();
-        const bool file = guard.has_object() && Qualifies(guard.metadata());
+        const bool file = guard.has_object() && QualifiesForIndex(guard.metadata());
         const Rank rank = file ? RankOf(guard.metadata()) : 0;
         const Lease* const lease =
             file ? GroupLeaseOf(guard.metadata()) : nullptr;
@@ -412,6 +428,7 @@ class LeaseEvictionIndex final : public EvictionIndex {
         }
     }
 
+    const ReplicaQualifier replica_qualifier_;
     mutable std::mutex mutex_;
     Buckets buckets_;
     // Each keyed by the lease it holds. Declared after the buckets, so every

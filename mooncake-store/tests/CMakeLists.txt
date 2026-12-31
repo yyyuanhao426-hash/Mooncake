@@ -1,5 +1,19 @@
 set(MOONCAKE_STORE_TESTS_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 
+# In static builds mooncake_nof_spdk (a PRIVATE dependency of mooncake_store)
+# references device/accelerator symbols defined in mooncake_store, forming a
+# link-order cycle. GNU/Clang linkers resolve it with a rescanning link group.
+function(mooncake_add_nof_link_group target)
+  if(NOT BUILD_SHARED_LIBS
+     AND TARGET mooncake_nof_spdk
+     AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.24
+     AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_link_libraries(
+      ${target}
+      PUBLIC "$<LINK_GROUP:RESCAN,mooncake_store,mooncake_nof_spdk>")
+  endif()
+endfunction()
+
 add_executable(store_diagnostics_test store_diagnostics_test.cpp)
 target_include_directories(store_diagnostics_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 target_link_libraries(store_diagnostics_test PRIVATE mooncake_common gtest gtest_main pthread)
@@ -22,6 +36,7 @@ function(add_store_test name)
            gtest
            gtest_main
            pthread)
+  mooncake_add_nof_link_group(${name})
   add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
@@ -60,6 +75,7 @@ function(add_ha_test name)
            gtest
            gtest_main
            pthread)
+  mooncake_add_nof_link_group(${name})
   add_test(NAME ${name} COMMAND ${name})
 endfunction()
 

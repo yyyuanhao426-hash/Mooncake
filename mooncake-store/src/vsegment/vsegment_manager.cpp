@@ -16,6 +16,13 @@
 namespace mooncake::vsegment {
 namespace {
 
+bool IsNoFMedium(const std::string& medium) {
+    if (medium.size() != 3) return false;
+    return (medium[0] == 'n' || medium[0] == 'N') &&
+           (medium[1] == 'o' || medium[1] == 'O') &&
+           (medium[2] == 'f' || medium[2] == 'F');
+}
+
 VSegmentAllocationResult ManagerError(ErrorCode error, std::string detail) {
     VSegmentAllocationResult result;
     result.error = error;
@@ -175,6 +182,16 @@ VSegmentPutStartResult VSegmentManager::StartPut(
     if (operation_id.empty() || length == 0 || !profiles_.count(profile_name))
         return {ErrorCode::INVALID_PARAMS, operation_id, {},
                 "invalid PutStart operation, length, or profile"};
+
+    {
+        const auto found_profile = profiles_.find(profile_name);
+        const auto& profile = found_profile->second;
+        if (IsNoFMedium(profile.required_medium) &&
+            (profile.io_alignment == 0 ||
+             length % profile.io_alignment != 0))
+            return {ErrorCode::INVALID_PARAMS, operation_id, {},
+                    "NoF object length must satisfy profile io_alignment"};
+    }
 
     for (int pass = 0; pass < 2; ++pass) {
         std::shared_ptr<VSegmentDeferredCommitHandle> fence;
@@ -579,6 +596,14 @@ ReservationResult VSegmentManager::ReservePut(
             managed->second.lifecycle != Lifecycle::ACTIVE)
             return ReservationError(ErrorCode::SEGMENT_NOT_FOUND,
                                     "vsegment not found or not active");
+        const auto profile = profiles_.find(managed->second.profile_name);
+        if (profile != profiles_.end() &&
+            IsNoFMedium(profile->second.required_medium) &&
+            (length == 0 || profile->second.io_alignment == 0 ||
+             length % profile->second.io_alignment != 0))
+            return ReservationError(
+                ErrorCode::INVALID_PARAMS,
+                "object length must satisfy profile io_alignment");
         auto existing = operation_vsegments_.find(operation_id);
         if (existing != operation_vsegments_.end() &&
             existing->second != vsegment_id)
@@ -1250,6 +1275,14 @@ bool VSegmentManager::FindView(const std::string& vsegment_id,
     return true;
 }
 
+std::optional<std::string> VSegmentManager::ProfileNameOf(
+    const std::string& vsegment_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto vsegment = vsegments_.find(vsegment_id);
+    if (vsegment == vsegments_.end()) return std::nullopt;
+    return vsegment->second.profile_name;
+}
+
 void VSegmentManager::ComputePoolCapacity() {
     quota_bytes_ = 0;
     capacity_bytes_ = 0;
@@ -1301,9 +1334,20 @@ VSegmentManagerStats VSegmentManager::Stats() const {
             // (TransitionLifecycle); counting it would double-count capacity
             // reused by a new vsegment.
             if (managed.lifecycle == Lifecycle::RETIRED) continue;
+            const auto free_bytes = managed.logical_allocator->FreeBytes();
             stats.logical_capacity_bytes += managed.view.logical_capacity;
-            stats.logical_free_bytes +=
-                managed.logical_allocator->FreeBytes();
+            stats.logical_free_bytes += free_bytes;
+            const auto profile = profiles_.find(managed.profile_name);
+            if (profile != profiles_.end() &&
+                IsNoFMedium(profile->second.required_medium)) {
+                stats.nof_logical_used_bytes +=
+                    managed.view.logical_capacity - free_bytes;
+            } else {
+                stats.memory_logical_used_bytes +=
+                    managed.view.logical_capacity - free_bytes;
+                stats.memory_logical_capacity_bytes +=
+                    managed.view.logical_capacity;
+            }
             stats.reserved_bytes += managed.logical_allocator->ReservedBytes();
             stats.reservations +=
                 managed.logical_allocator->ReservationCount();

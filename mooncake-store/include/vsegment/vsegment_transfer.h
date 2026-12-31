@@ -17,6 +17,8 @@ namespace mooncake::vsegment {
 struct EndpointTransferSubRequest {
     TransferSubRequest transfer;
     std::string endpoint;
+    PSegmentBackend backend{PSegmentBackend::TRANSFER_ENGINE};
+    uint64_t io_alignment{1};
 };
 
 struct VSegmentTransferPlan {
