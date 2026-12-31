@@ -408,6 +408,8 @@ enum class ErrorCode : int32_t {
     TRANSFER_FAIL = -800,  ///< Transfer operation failed.
     /// Store checksum verification failed.
     CHECKSUM_MISMATCH = -801,
+    /// NoF transport endpoint could not be attached/opened; transient, retry.
+    NOF_ENDPOINT_UNAVAILABLE = -802,
 
     // RPC errors (Range: -900 to -999)
     RPC_FAIL = -900,     ///< RPC operation failed.

@@ -901,6 +901,14 @@ struct NofMetric {
           nof_write_errors(
               "mooncake_nof_write_errors_total",
               "Failed NoF write I/O attempts (submission or completion)",
+              labels),
+          nof_attach_retries(
+              "mooncake_nof_attach_retries_total",
+              "Explicit NoF controller attach retries after a transient failure",
+              labels),
+          nof_attach_failures(
+              "mooncake_nof_attach_failures_total",
+              "NoF controller attach/open failures after retries exhausted",
               labels) {
         nof_read_bytes.inc(0);
         nof_write_bytes.inc(0);
@@ -908,6 +916,8 @@ struct NofMetric {
         nof_write_ops.inc(0);
         nof_read_errors.inc(0);
         nof_write_errors.inc(0);
+        nof_attach_retries.inc(0);
+        nof_attach_failures.inc(0);
     }
 
     ylt::metric::counter_t nof_read_bytes;
@@ -916,6 +926,8 @@ struct NofMetric {
     ylt::metric::counter_t nof_write_ops;
     ylt::metric::counter_t nof_read_errors;
     ylt::metric::counter_t nof_write_errors;
+    ylt::metric::counter_t nof_attach_retries;
+    ylt::metric::counter_t nof_attach_failures;
 
     void ObserveRead(uint64_t bytes) {
         nof_read_ops.inc();
@@ -931,6 +943,12 @@ struct NofMetric {
 
     void RecordWriteErrors() { nof_write_errors.inc(); }
 
+    void RecordAttachRetries(uint64_t count) {
+        if (count > 0) nof_attach_retries.inc(static_cast<int64_t>(count));
+    }
+
+    void RecordAttachFailure() { nof_attach_failures.inc(); }
+
     void serialize(std::string& str) {
         nof_read_bytes.serialize(str);
         nof_write_bytes.serialize(str);
@@ -938,6 +956,8 @@ struct NofMetric {
         nof_write_ops.serialize(str);
         nof_read_errors.serialize(str);
         nof_write_errors.serialize(str);
+        nof_attach_retries.serialize(str);
+        nof_attach_failures.serialize(str);
     }
 
     std::string summary_metrics() {

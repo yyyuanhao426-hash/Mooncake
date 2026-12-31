@@ -9,6 +9,7 @@
 
 #include "cvm/etcd_view_store.h"
 #include "master_client.h"
+#include "rpc_helper.h"
 #include "rpc_service.h"
 #include "store_rpc_client_io_context.h"
 
@@ -475,7 +476,15 @@ tl::expected<ReturnType, ErrorCode> InterMasterRpcClient::invoke_rpc(
                 co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
             }
             if constexpr (std::is_void_v<ReturnType>) {
-                result->result();
+                using VoidResponse = decltype(result->result());
+                if constexpr (TlExpected<VoidResponse>) {
+                    auto response = result->result();
+                    if (!response) {
+                        co_return tl::make_unexpected(response.error());
+                    }
+                } else {
+                    result->result();
+                }
                 co_return tl::expected<ReturnType, ErrorCode>{};
             } else {
                 co_return result->result();

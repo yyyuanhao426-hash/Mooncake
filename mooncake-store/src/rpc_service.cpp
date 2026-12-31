@@ -2523,6 +2523,14 @@ std::string WrappedMasterService::GetVSegmentStorageLogLine() const {
     return master_service_.GetVSegmentStorageLogLine();
 }
 
+bool WrappedMasterService::IsVSegmentReadyForTraffic() const {
+    return master_service_.IsVSegmentReadyForTraffic();
+}
+
+std::string WrappedMasterService::GetVSegmentInitStateName() const {
+    return master_service_.GetVSegmentInitStateName();
+}
+
 tl::expected<InterMasterHandshakeResponse, ErrorCode>
 WrappedMasterService::InterMasterHandshake() {
     return execute_rpc(

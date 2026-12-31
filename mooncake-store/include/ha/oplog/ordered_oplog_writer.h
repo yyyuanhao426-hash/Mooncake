@@ -20,6 +20,9 @@ namespace mooncake {
 
 struct OrderedOpLogWriterConfig {
     size_t max_entries_per_batch{1024};
+    // etcd 默认 --max-request-bytes 为 1.5MiB；按 base64 编码后的估算字节
+    // 提前封批，避免多条中等记录拼成超过 etcd 上限的单个 value。
+    size_t max_batch_bytes{1024 * 1024};
     DurablePrefix initial_durable_prefix{};
     std::chrono::milliseconds retry_timeout{0};
 };

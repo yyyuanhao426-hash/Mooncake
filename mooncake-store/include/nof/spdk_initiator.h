@@ -23,6 +23,7 @@ class SpdkInitiator : public NVMeoFInitiator {
     bool ProbeSegment(const std::string& transport_str, uint32_t timeout_ms,
                       std::string* error_reason) override;
     uint32_t GetBlockSize(const NofSegmentHandle* handle) override;
+    uint64_t AttachRetryCount() const override;
     int SubmitIO(NofSegmentHandle* handle, void* buffer, uint64_t byte_offset,
                  uint64_t byte_length, NofIOOp op,
                  NofIOAdaptor* adaptor) override;

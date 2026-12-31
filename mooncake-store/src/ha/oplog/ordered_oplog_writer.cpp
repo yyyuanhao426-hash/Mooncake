@@ -84,8 +84,25 @@ struct OrderedOpLogWriter::Impl {
         if (batch_busy || committed_entries.empty()) {
             return;
         }
-        size_t count =
+        // Bound the batch by encoded bytes as well as entry count: etcd rejects
+        // a request whose value exceeds --max-request-bytes (default 1.5MiB)
+        // and the batch JSON base64-encodes every payload.
+        size_t count = 0;
+        size_t encoded_bytes = 0;
+        const size_t max_count =
             std::min(committed_entries.size(), config.max_entries_per_batch);
+        for (; count < max_count; ++count) {
+            const auto& entry = committed_entries[count].entry;
+            const size_t entry_bytes =
+                4 * ((entry.payload.size() + 2) / 3) +
+                entry.tenant_id.size() + entry.object_key.size() + 64;
+            // Always seal at least one entry: a single record may legitimately
+            // exceed the budget (it is still bounded by the per-entry payload
+            // cap), and refusing to seal would stall the writer.
+            if (count > 0 && encoded_bytes + entry_bytes > config.max_batch_bytes)
+                break;
+            encoded_bytes += entry_bytes;
+        }
         // Never split a commit group across records: if the cap lands in the
         // middle of a group, extend the seal to the end of that group. The
         // cap is a batching efficiency knob; a group's atomicity is not.
